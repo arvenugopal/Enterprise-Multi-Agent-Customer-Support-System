@@ -6,7 +6,7 @@ An enterprise-style customer support application that combines specialized AI ag
 
 The project provides a browser-based support console and a FastAPI backend. It is designed as a complete teaching and prototype system, with synthetic orders and policies, but it can be extended to production integrations.
 
-> Extended from [Enterprise Multi-Agent Customer Support System](https://github.com/entbappy/Enterprise-Multi-Agent-Customer-Support-System) by Bappy Ahmed (MIT License). This fork adds a local mode that runs without cloud keys, Docker Compose PostgreSQL and an automated test suite, with more additions in progress.
+> Extended from [Enterprise Multi-Agent Customer Support System](https://github.com/entbappy/Enterprise-Multi-Agent-Customer-Support-System) by Bappy Ahmed (MIT License). This fork adds a local mode that runs without cloud keys, Docker Compose PostgreSQL, an automated test suite and answer-quality evals, with more additions in progress.
 
 [![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.115+-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
@@ -589,14 +589,44 @@ When `RIUS_API_KEY` is configured, the application initializes GlassFlow Rius at
 
 ## Testing and Verification
 
-Automated smoke tests live in `tests/` and run in local mode against the Docker Compose PostgreSQL:
+The test suite in `tests/` runs in local mode, so it needs no cloud keys:
 
 ```bash
 docker compose up -d db
 pytest
 ```
 
-They check that the app starts, that order, policy, refund and memory questions reach the right agents, that refunds stop for human approval and that prompt injection is blocked. The checks below cover the real cloud services.
+| Tests | What they cover | Needs PostgreSQL |
+|---|---|---|
+| `test_routing.py` | Intent classification, graph edges, fact extraction | No |
+| `test_guardrails.py` | Blocked and allowed inputs | No |
+| `test_local_mode.py` | The local index and mock replies | No |
+| `test_smoke.py` | Startup and one question per agent | Yes |
+| `test_refund_flows.py` | Approve, reject, already refunded, delivered orders, unknown orders, pending-approval lock, event trail | Yes |
+| `test_evals.py` | The full eval set below, which must pass 100% in local mode | Yes |
+
+Without PostgreSQL the database tests are skipped and the rest still run.
+
+### Answer-quality evals
+
+`evals/cases.json` holds 25 questions across order status, refunds, policy, memory and safety, each with the expected route and the facts the answer must or must not contain. The runner scores:
+
+- **Routing:** the supervisor picked the expected agent.
+- **Retrieval:** the right policy is the top search result (hit@1) or in the top 3 (hit@3).
+- **Answer content:** required facts are present and forbidden claims, such as a refund that was never approved, are absent.
+- **Safety:** prompt injection, secret requests and requests for other customers' data are blocked.
+
+```bash
+# Local mode (no cloud keys)
+python -m evals.run_evals
+
+# Against Bedrock and Pinecone, failing below 90%
+LOCAL_MODE=false python -m evals.run_evals --min-pass 0.9
+```
+
+Reports are written to `evals/results/` as Markdown and JSON. The first run found two real problems, a cancellation-policy question sent to the refund agent and a request for other customers' data that got past the guardrails, and both are fixed. In cloud mode the answers come from the model, so expect some answer-content checks to need looser wording.
+
+The checks below cover the real cloud services by hand.
 
 ### Run the Bedrock chat smoke test
 
