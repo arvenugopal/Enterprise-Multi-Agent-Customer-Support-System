@@ -1,0 +1,18 @@
+# Copy to terraform.tfvars and adjust. Never commit real secrets here: they go in Secrets Manager.
+project           = "support-agents"
+environment       = "prod"
+aws_region        = "us-east-1"
+github_repository = "arvenugopal/enterprise-multi-agent-customer-support-system"
+
+certificate_arn       = "arn:aws:acm:us-east-1:111122223333:certificate/replace-me"
+allowed_ingress_cidrs = ["0.0.0.0/0"]
+
+db_multi_az        = true
+single_nat_gateway = false
+
+# First apply only: start with no tasks, deploy an image through CI, then set back to 2.
+desired_count = 0
+
+audit_lock_mode      = "GOVERNANCE"
+audit_retention_days = 365
+bootstrap_admin_email = "you@example.com"

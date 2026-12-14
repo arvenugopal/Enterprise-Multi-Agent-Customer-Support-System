@@ -1,0 +1,10 @@
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+terraform.tfvars
+backend.hcl
+crash.log
+# Created on first init. Commit it from the machine that runs the first real apply, with
+# `terraform providers lock -platform=linux_amd64 -platform=darwin_arm64` so CI and laptops agree.
+.terraform.lock.hcl
