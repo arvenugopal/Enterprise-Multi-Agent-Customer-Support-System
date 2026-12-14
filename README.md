@@ -40,6 +40,8 @@ The project provides a browser-based support console and a FastAPI backend. It i
 - [Audit Log](#audit-log)
 - [Observability](#observability)
 - [Testing and Verification](#testing-and-verification)
+- [AWS Deployment](#aws-deployment)
+- [CI and Security Scans](#ci-and-security-scans)
 - [Deployment Considerations](#deployment-considerations)
 - [Troubleshooting](#troubleshooting)
 - [Roadmap](#roadmap)
@@ -183,10 +185,14 @@ Enterprise-Multi-Agent-Customer-Support-System/
 │   ├── templates/
 │   │   └── index.html           # Main web interface
 │   ├── audit.py                 # Hash-chained, append-only audit log
+│   ├── audit_export.py          # Copies the audit log to locked S3 storage
 │   ├── auth.py                  # Sign-in, tokens and roles
 │   ├── config.py                # Environment-backed settings
 │   ├── db.py                    # PostgreSQL schema and operations
 │   └── main.py                  # FastAPI application and API routes
+├── .github/
+│   ├── workflows/ci.yml         # Lint, tests, evals, scans, gated deploy
+│   └── dependabot.yml           # Weekly dependency and action updates
 ├── data/
 │   ├── orders.json              # Synthetic order seed data
 │   └── policies.json            # Company policy seed data
@@ -194,6 +200,7 @@ Enterprise-Multi-Agent-Customer-Support-System/
 │   ├── Enterprise_Multi_Agent_Customer_Support_Doc.md
 │   ├── Enterprise_Multi_Agent_Implementation_Order.md
 │   └── Enterprise Multi-Agent Support Architecture.png
+├── infra/terraform/            # AWS: VPC, RDS, ECS Fargate, ALB, WAF, KMS, S3 Object Lock
 ├── rails/
 │   ├── config.yml               # NeMo configuration
 │   └── rails.co                 # NeMo input flow
@@ -299,7 +306,8 @@ ENABLE_NEMO=true
 
 | Variable | Required | Default | Description |
 |---|---:|---|---|
-| `DATABASE_URL` | Yes | — | PostgreSQL connection URL used for application data and LangGraph checkpoints |
+| `DATABASE_URL` | Yes* | — | PostgreSQL connection URL used for application data and LangGraph checkpoints |
+| `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `DB_SSLMODE` | No | port `5432`, name `support`, `require` | *Used to build the URL when `DATABASE_URL` is empty. ECS uses these, so the RDS password comes straight from Secrets Manager |
 | `AWS_ACCESS_KEY_ID` | Depends | — | AWS credential key; omit to use another configured boto3 credential source |
 | `AWS_SECRET_ACCESS_KEY` | Depends | — | AWS credential secret; must be supplied together with the access key |
 | `AWS_SESSION_TOKEN` | No | — | Temporary AWS session credential |
@@ -315,8 +323,11 @@ ENABLE_NEMO=true
 | `RIUS_CAPTURE_CONTENT` | No | `false` | Whether Rius captures request content |
 | `ENABLE_NEMO` | No | `true` | Enables NeMo input guardrail classification |
 | `REFUND_DUAL_APPROVAL_LIMIT` | No | `250` | Refunds above this amount need two different reviewers |
+| `AUDIT_EXPORT_BUCKET` | No | — | S3 bucket (with Object Lock) that receives audit log copies |
+| `AUDIT_EXPORT_PREFIX` | No | `audit/` | Key prefix inside that bucket |
+| `AUDIT_EXPORT_DIR` | No | — | Local folder target instead of S3, for testing |
 
-The application exits if `DATABASE_URL` is missing. Pinecone and Bedrock must also be available because policy seeding occurs during startup.
+The application exits if neither `DATABASE_URL` nor the `DB_*` parts are set. Pinecone and Bedrock must also be available because policy seeding occurs during startup.
 
 The Pinecone index is serverless and is created automatically if it does not exist. The configured index must use a `1024`-dimension cosine vector space.
 
@@ -648,7 +659,18 @@ How it resists tampering:
 
 - **Append-only:** database triggers reject `UPDATE`, `DELETE` and `TRUNCATE` on `audit_log`.
 - **Hash chain:** each entry stores the SHA-256 of its own content plus the previous entry's hash. `GET /api/admin/audit/verify` recomputes the chain and names the first entry that no longer matches, so an edit or a deletion in the middle is found even by someone able to switch the triggers off.
-- **Limits:** a database owner could still drop the newest entries or rebuild the whole chain. Keep the `head` hash from `verify` somewhere else (a ticket, a log store, S3 with Object Lock), and run the app with a database role that does not own the table. Shipping entries to a write-once store is planned with the AWS infrastructure step.
+- **Limits:** a database owner could still drop the newest entries or rebuild the whole chain. Run the app with a database role that does not own the table, and keep copies outside the database as below.
+
+### Copies in write-once storage
+
+`python -m app.audit_export` copies every entry not yet exported to S3 (`AUDIT_EXPORT_BUCKET`) or a folder (`AUDIT_EXPORT_DIR`). On AWS it runs every hour as a scheduled ECS task (`audit_export_schedule` in Terraform).
+
+- It checks the hash chain from the start, or from the last exported entry, before writing anything. A broken chain is not exported and the command exits with code 1, so the scheduled run shows as failed.
+- Each batch is a `.jsonl` file plus a `.manifest.json` with the entry range, the head hash and the file's SHA-256, under `YYYY/MM/DD/`. S3 also checks the SHA-256 on upload.
+- The bucket has Object Lock with a default retention (`audit_lock_mode`, `audit_retention_days`), so nobody, including the app, can change or delete a copy until it expires. Files are never overwritten.
+- Each run records what it sent in the `audit_exports` table. Two runs at once cannot both export: the second exits with code 3.
+
+Exit codes: `0` exported or nothing new, `1` chain broken, `2` no target set, `3` another export is running.
 
 ---
 
@@ -766,27 +788,79 @@ For reliable verification, test:
 
 ---
 
+## AWS Deployment
+
+`infra/terraform/` describes a production setup on AWS. Nothing in this repository applies it automatically; you run `terraform apply` yourself, in your own account.
+
+| Piece | What it is |
+|---|---|
+| Network | VPC over 2 or 3 zones, public subnets for the load balancer only, private subnets for the app and database, NAT, S3 gateway endpoint, VPC flow logs |
+| App | ECS Fargate service behind an Application Load Balancer, no public IPs, deployment circuit breaker with automatic rollback |
+| Edge | HTTPS with TLS 1.2+ and HTTP redirect when `certificate_arn` is set; optional WAF with AWS managed rules and a per-IP rate limit |
+| Database | RDS PostgreSQL 16, encrypted, Multi-AZ, TLS required, backups, deletion protection, Performance Insights. RDS keeps the master password in Secrets Manager; Terraform never sees it |
+| Secrets | Secrets Manager for the sign-in signing key, the Pinecone key and the first admin's password, all encrypted with one customer-managed KMS key |
+| Audit archive | S3 bucket with Object Lock, KMS encryption and access logging; an hourly scheduled task fills it |
+| Images | ECR with immutable tags, scan on push and a 30-image lifecycle |
+| CI access | GitHub OIDC role limited to this repository's `production` environment, able only to push the image and update this one service |
+
+IAM is kept narrow: the app's task role may call only the two Bedrock models and write to the audit bucket. Security groups allow only load balancer to app on 8000 and app to database on 5432.
+
+### First deployment
+
+You need Terraform 1.10 or newer, AWS credentials for the target account, and Bedrock model access enabled for the two models in that region.
+
+```bash
+cd infra/terraform
+cp backend.hcl.example backend.hcl            # an existing, encrypted state bucket
+cp terraform.tfvars.example terraform.tfvars  # region, repo, certificate, sizes
+terraform init -backend-config=backend.hcl
+terraform plan -out=tfplan
+terraform apply tfplan                         # desired_count = 0 on the first apply
+```
+
+Then:
+
+1. Put the Pinecone key into the secret named by `terraform output pinecone_secret_arn`, so it never lands in Terraform state.
+2. On GitHub, create a `production` environment (add yourself as a required reviewer) and set the repository variables `AWS_DEPLOY_ROLE_ARN`, `AWS_REGION`, `ECR_REPOSITORY_URL`, `ECS_CLUSTER`, `ECS_SERVICE` and `TASK_FAMILY` from `terraform output`.
+3. Merge to `main`. CI builds, scans and pushes the image, then rolls it out.
+4. Set `desired_count = 2` and apply again. Sign in with `bootstrap_admin_email` and the password from `terraform output bootstrap_admin_secret_arn`, then change it.
+
+`GOVERNANCE` lock mode lets a specially permitted admin remove a lock; `COMPLIANCE` lets nobody, not even the account root, until it expires. Start with `GOVERNANCE` while you are trying it out.
+
+## CI and Security Scans
+
+`.github/workflows/ci.yml` runs on every pull request and on `main`. Every third-party action is pinned to a commit, and Dependabot proposes updates weekly for actions, Python packages, the base image and Terraform providers.
+
+| Job | What it checks |
+|---|---|
+| `lint` | Ruff |
+| `test` | The full pytest suite against PostgreSQL 16 (a missing database fails the job instead of skipping), every eval case, and an audit export to a folder |
+| `security` | Bandit on the app code, pip-audit on dependencies, Gitleaks on the whole git history |
+| `iac` | `terraform fmt`, `validate` and Checkov; findings also go to the Security tab where code scanning is available |
+| `image` | Builds the container, checks it runs as a non-root user, and fails on critical vulnerabilities that have a fix (Grype) |
+| `deploy` | Only on `main`, only after all of the above pass, and only once `AWS_DEPLOY_ROLE_ARN` is set. Signs in to AWS with OIDC (no stored keys), pushes the image tagged with the commit, and waits until ECS reports the new tasks healthy |
+
+Checkov exceptions are written next to the resource they apply to, each with its reason (for example, load balancer logs only support S3-managed encryption). pip-audit ignores four advisories in `orjson`, which has no fixed release yet; the reason is in the workflow.
+
 ## Deployment Considerations
 
 Before production deployment:
 
 - Set a strong `JWT_SECRET` from a secret manager, or move sign-in to your identity provider (OIDC)
 - Add rate limiting and lockout on `/api/auth/login`
-- Use HTTPS and a secret manager
 - Restrict database and Pinecone network access
 - Configure CORS for approved frontend origins
 - Add rate limiting and request quotas
 - Use a real payment and refund provider
 - Replace synthetic order data with an order-management integration
 - Add tenant isolation if several businesses share one deployment
-- Add retention policies for messages, events and facts, and an archive for audit logs
-- Run the app with a database role that cannot alter or own `audit_log`, and store the audit head hash outside the database
+- Add retention policies for messages, events and facts
+- Run the app with a database role that cannot alter or own `audit_log`
 - Pin or validate model versions
-- Run automated integration tests in CI
 - Configure structured application logging and alerting
 - Add metrics for latency, model errors, guardrail blocks, and approval times
 
-The included [Dockerfile](Dockerfile) defines a Python 3.12 Uvicorn runtime. Before container builds, ensure every path referenced by the Dockerfile exists and that runtime environment variables are supplied through your platform's secret system.
+The [Dockerfile](Dockerfile) builds a Python 3.12 image that runs as a non-root user and has a health check on `/api/health`. The AWS setup above supplies its settings and secrets.
 
 ---
 
@@ -833,7 +907,7 @@ Potential production extensions include:
 - Streaming model responses
 - Admin and reviewer dashboards
 - Redis or managed cache
-- Kubernetes or managed container deployment
+- Kubernetes deployment as an alternative to ECS
 - Per-tenant memory partitions
 
 ---
