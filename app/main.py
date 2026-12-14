@@ -4,13 +4,15 @@ from pathlib import Path
 import rius
 from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.types import Command
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
 from app.config import settings
+from app import audit
 from app.db import (init, connect, message, event, policies, history, save_fact, facts, thread_owner, claim_thread,
-                    list_users, create_user, update_user, pending_refund_requests)
+                    list_users, create_user, update_user, pending_refund_requests, get_refund_request,
+                    refund_approvers, add_refund_approval, decision_lock, Busy)
 from app.auth import (current_user, require_role, is_staff, authenticate, issue_token, hash_password, seed_users,
                       jwt_secret, public, ROLES)
 from app.services.guardrails import validate
@@ -33,6 +35,7 @@ def startup():
     global workflow, _checkpoint_context
     if not settings.database_url: raise RuntimeError('DATABASE_URL is required')
     init()
+    audit.init()
     jwt_secret()  # fail fast when JWT_SECRET is missing outside local mode
     seed_users()
     if settings.rius_api_key:
@@ -59,6 +62,8 @@ class ChatRequest(BaseModel):
 class ApprovalRequest(BaseModel):
     thread_id: str
     approved: bool
+    # Every decision needs a short reason. It goes on the request and in the audit log.
+    reason: str = Field(min_length=3, max_length=500)
 
 class LoginRequest(BaseModel):
     email: str = Field(min_length=3, max_length=254)
@@ -79,13 +84,20 @@ def check_thread_access(thread_id, user):
     """Customers see only their own cases; staff see all. Unknown and foreign cases look the same."""
     owner = thread_owner(thread_id)
     if is_staff(user): return owner
-    if owner != user['email']: raise HTTPException(404, 'Case not found')
+    if owner != user['email']:
+        audit.record('case.access_denied', 'denied', user['email'], user['role'], thread_id)
+        raise HTTPException(404, 'Case not found')
     return owner
 
-def view(thread_id):
+def view(thread_id, staff=False):
     state = workflow.get_state({'configurable': {'thread_id': thread_id}})
     if state.interrupts:
-        return {'thread_id':thread_id,'status':'approval_required','approval':state.interrupts[0].value}
+        approval = dict(state.interrupts[0].value)
+        approval.setdefault('approvals_needed', 1)
+        approvers = refund_approvers(approval['request_id'])
+        approval['approvals'] = len(approvers)
+        if staff: approval['approvers'] = approvers
+        return {'thread_id':thread_id,'status':'approval_required','approval':approval}
     return {'thread_id':thread_id,'status':'completed',
             'answer':state.values.get('answer','No response available.')}
 
@@ -96,8 +108,9 @@ def home(request: Request): return templates.TemplateResponse(request, 'index.ht
 def login(req: LoginRequest):
     user = authenticate(req.email, req.password)
     if not user:
-        event('system', 'login_failed', {'email': req.email.strip().lower()[:254]})
+        audit.record('auth.login', 'failed', req.email.strip().lower())
         raise HTTPException(401, 'Wrong email or password')
+    audit.record('auth.login', 'ok', user['email'], user['role'])
     return {'access_token': issue_token(user), 'token_type': 'bearer', 'user': public(user)}
 
 @app.get('/api/auth/me')
@@ -110,7 +123,10 @@ def chat(req: ChatRequest, user=Depends(current_user)):
     if req.thread_id and thread_owner(thread):
         check_thread_access(thread, user)
     else:
-        claim_thread(thread, user['email'])
+        if claim_thread(thread, user['email']) == user['email']:
+            audit.record('case.opened', 'ok', user['email'], user['role'], thread)
+        else:
+            check_thread_access(thread, user)
     if req.thread_id:
         old = workflow.get_state({'configurable': {'thread_id': thread}})
         if old.interrupts:
@@ -128,10 +144,16 @@ def chat(req: ChatRequest, user=Depends(current_user)):
             save_fact(thread,key,value)
         message(thread,'user',req.question)
         customer = None if is_staff(user) else user['customer'] or '__no_customer__'
-        workflow.invoke({'question':req.question,'thread_id':thread,'customer':customer},
+        workflow.invoke({'question':req.question,'thread_id':thread,'customer':customer,
+                         'user_email':user['email'],'user_role':user['role']},
                         config={'configurable':{'thread_id':thread}})
-        result = view(thread)
+        result = view(thread, staff=is_staff(user))
         if result['status']=='completed': message(thread,'assistant',result['answer'])
+        else:
+            a = result['approval']
+            audit.record('refund.requested', 'pending', user['email'], user['role'], a['request_id'],
+                         {'order_id': a['order_id'], 'amount': a['amount'], 'approvals_needed': a['approvals_needed'],
+                          'thread_id': thread})
         return result
     except Exception as e:
         logging.getLogger(__name__).exception('Chat workflow failed')
@@ -142,19 +164,38 @@ def chat(req: ChatRequest, user=Depends(current_user)):
 @app.post('/api/approve')
 @rius.observe
 def approve(req: ApprovalRequest, user=Depends(require_role('reviewer', 'admin'))):
+    reason = req.reason.strip()
+    if len(reason) < 3: raise HTTPException(422, 'Give a short reason for the decision')
     owner = thread_owner(req.thread_id)
     if owner == user['email']:
         # Separation of duties: nobody approves a refund on a case they opened.
+        audit.record('refund.blocked', 'own_case', user['email'], user['role'], req.thread_id)
         raise HTTPException(403, 'You cannot decide a refund on your own case')
-    state = workflow.get_state({'configurable':{'thread_id':req.thread_id}})
-    if not state.interrupts: raise HTTPException(409,'No pending approval for this case')
     try:
-        workflow.invoke(Command(resume={'approved':req.approved,'reviewer':user['email']}),
-                        config={'configurable':{'thread_id':req.thread_id}})
-    except Exception:
-        logging.getLogger(__name__).exception('Approval workflow failed')
-        raise HTTPException(500,'Approval failed; inspect server logs.')
-    result = view(req.thread_id)
+        with decision_lock(req.thread_id):
+            state = workflow.get_state({'configurable':{'thread_id':req.thread_id}})
+            if not state.interrupts: raise HTTPException(409,'No pending approval for this case')
+            request_id = state.interrupts[0].value['request_id']
+            pending = get_refund_request(request_id)
+            needed = pending['approvals_needed'] if pending else 1
+            if req.approved:
+                approvers = add_refund_approval(request_id, user['email'], reason, user['role'])
+                if approvers is None:
+                    audit.record('refund.blocked', 'already_approved', user['email'], user['role'], request_id)
+                    raise HTTPException(409, 'You already approved this refund. A different reviewer must give the second approval.')
+                if len(approvers) < needed:
+                    # Wait for a second person; the order is not touched yet.
+                    return view(req.thread_id, staff=True)
+            try:
+                workflow.invoke(Command(resume={'approved':req.approved,'reviewer':user['email'],
+                                                'reason':reason,'role':user['role']}),
+                                config={'configurable':{'thread_id':req.thread_id}})
+            except Exception:
+                logging.getLogger(__name__).exception('Approval workflow failed')
+                raise HTTPException(500,'Approval failed; inspect server logs.')
+    except Busy:
+        raise HTTPException(409, 'Another reviewer is deciding this case right now. Refresh and try again.')
+    result = view(req.thread_id, staff=True)
     if result['status']=='completed': message(req.thread_id,'assistant',result['answer'])
     return result
 
@@ -198,15 +239,22 @@ def memory_info(thread_id: str, user=Depends(current_user)):
 def refund_requests(thread_id: str, user=Depends(current_user)):
     check_thread_access(thread_id, user)
     with connect() as c:
-        rows=c.execute('SELECT id,order_id,decision,amount,created_at,decided_at,decided_by FROM refund_requests WHERE thread_id=%s ORDER BY created_at DESC',(thread_id,)).fetchall()
+        rows=c.execute('SELECT id,order_id,decision,amount,created_at,decided_at,decided_by,decision_reason,approvals_needed '
+                       'FROM refund_requests WHERE thread_id=%s ORDER BY created_at DESC',(thread_id,)).fetchall()
+    staff = is_staff(user)
+    # Staff see who decided and why; customers see the outcome only.
     return [{'id':str(r['id']),'order_id':r['order_id'],'decision':r['decision'],'amount':float(r['amount']),'created_at':r['created_at'].isoformat(),
              'decided_at':r['decided_at'].isoformat() if r['decided_at'] else None,
-             'decided_by':r['decided_by'] if is_staff(user) else None} for r in rows]
+             'approvals_needed':r['approvals_needed'],
+             'decided_by':r['decided_by'] if staff else None,
+             'reason':r['decision_reason'] if staff else None,
+             'approvers':refund_approvers(r['id']) if staff else None} for r in rows]
 
 
 @app.get('/api/review/pending')
 def review_queue(user=Depends(require_role('reviewer', 'admin'))):
-    return [dict(r, own_case=r['owner_email']==user['email']) for r in pending_refund_requests()]
+    return [dict(r, own_case=r['owner_email']==user['email'], i_approved=user['email'] in r['approvers'])
+            for r in pending_refund_requests()]
 
 
 @app.get('/api/admin/users')
@@ -222,15 +270,30 @@ def admin_create_user(req: NewUser, user=Depends(require_role('admin'))):
         create_user(req.email.lower(), hash_password(req.password), req.role, req.customer if req.role=='customer' else None)
     except ValueError:
         raise HTTPException(409, 'User already exists')
-    event('system', 'user_created', {'email': req.email.lower(), 'role': req.role, 'by': user['email']})
+    audit.record('admin.user_created', 'ok', user['email'], user['role'], req.email.lower(), {'role': req.role})
     return {'email': req.email.lower(), 'role': req.role}
 
 
 @app.patch('/api/admin/users/{email}')
 def admin_update_user(email: str, req: UserUpdate, user=Depends(require_role('admin'))):
     if email.lower() == user['email'] and (req.active is False or (req.role and req.role != 'admin')):
+        audit.record('admin.user_updated', 'denied', user['email'], user['role'], email.lower(), {'reason': 'own_access'})
         raise HTTPException(400, 'You cannot remove your own admin access')
     row = update_user(email.lower(), req.role, req.active)
     if not row: raise HTTPException(404, 'User not found')
-    event('system', 'user_updated', {'email': email.lower(), 'role': req.role, 'active': req.active, 'by': user['email']})
+    audit.record('admin.user_updated', 'ok', user['email'], user['role'], email.lower(),
+                 {'role': req.role, 'active': req.active})
     return row
+
+
+@app.get('/api/admin/audit')
+def admin_audit(action: str | None = None, actor: str | None = None, target: str | None = None,
+                before: int | None = None, limit: int = Query(100, ge=1, le=500), user=Depends(require_role('admin'))):
+    """Audit entries, newest first. Page back with ?before=<seq of the last entry you saw>."""
+    return audit.entries(action=action, actor=actor, target=target, limit=limit, before=before)
+
+
+@app.get('/api/admin/audit/verify')
+def admin_audit_verify(user=Depends(require_role('admin'))):
+    """Recompute the hash chain. Keep the returned head hash somewhere else to detect a cut-off tail later."""
+    return audit.verify()

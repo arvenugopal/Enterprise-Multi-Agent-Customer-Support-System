@@ -33,7 +33,7 @@ def test_public_endpoints_need_no_sign_in(client):
     ('get', '/api/refund-requests/x'), ('get', '/api/review/pending'), ('get', '/api/admin/users'),
 ])
 def test_private_endpoints_need_sign_in(client, method, path):
-    kwargs = {'json': {'question': 'hi', 'thread_id': 'x', 'approved': True}} if method == 'post' else {}
+    kwargs = {'json': {'question': 'hi', 'thread_id': 'x', 'approved': True, 'reason': 'Checked the order'}} if method == 'post' else {}
     assert getattr(client, method)(path, headers=NO_AUTH, **kwargs).status_code == 401
 
 
@@ -84,27 +84,32 @@ def test_only_staff_can_decide_refunds(client, customer6, reviewer, reset_order)
     body = chat(client, customer6, 'I want a refund for order ORD-1006').json()
     assert body['status'] == 'approval_required'
     thread = body['thread_id']
-    assert client.post('/api/approve', headers=customer6, json={'thread_id': thread, 'approved': True}).status_code == 403
+    assert client.post('/api/approve', headers=customer6, json={'thread_id': thread, 'approved': True, 'reason': 'Checked the order'}).status_code == 403
     queue = client.get('/api/review/pending', headers=reviewer).json()
     assert any(r['thread_id'] == thread and r['owner_email'] == 'customer6@example.com' for r in queue)
     assert client.get('/api/review/pending', headers=customer6).status_code == 403
-    r = client.post('/api/approve', headers=reviewer, json={'thread_id': thread, 'approved': True})
+    # ORD-1006 is over the two-person limit: the reviewer's approval alone does not refund it.
+    r = client.post('/api/approve', headers=reviewer, json={'thread_id': thread, 'approved': True, 'reason': 'Checked the order'})
+    assert r.status_code == 200 and r.json()['status'] == 'approval_required'
+    r = client.post('/api/approve', json={'thread_id': thread, 'approved': True, 'reason': 'Second check'})
     assert r.status_code == 200 and 'approved the refund' in r.json()['answer']
     staff_view = client.get(f'/api/refund-requests/{thread}', headers=reviewer).json()
-    assert staff_view[0]['decided_by'] == 'reviewer@example.com'
-    assert client.get(f'/api/refund-requests/{thread}', headers=customer6).json()[0]['decided_by'] is None
+    assert staff_view[0]['decided_by'] == 'admin@example.com'
+    assert staff_view[0]['approvers'] == ['reviewer@example.com', 'admin@example.com']
+    customer_view = client.get(f'/api/refund-requests/{thread}', headers=customer6).json()[0]
+    assert customer_view['decided_by'] is None and customer_view['approvers'] is None and customer_view['reason'] is None
     reset_order('ORD-1006', 'Delayed')
 
 
 def test_nobody_approves_a_refund_on_their_own_case(client, reviewer, reset_order):
     reset_order('ORD-1006', 'Delayed')
     thread = chat(client, reviewer, 'I want a refund for order ORD-1006').json()['thread_id']
-    r = client.post('/api/approve', headers=reviewer, json={'thread_id': thread, 'approved': True})
+    r = client.post('/api/approve', headers=reviewer, json={'thread_id': thread, 'approved': True, 'reason': 'Checked the order'})
     assert r.status_code == 403
     queue = client.get('/api/review/pending', headers=reviewer).json()
     assert [q['own_case'] for q in queue if q['thread_id'] == thread] == [True]
     # Someone else (the admin) can decide it.
-    assert client.post('/api/approve', json={'thread_id': thread, 'approved': False}).status_code == 200
+    assert client.post('/api/approve', json={'thread_id': thread, 'approved': False, 'reason': 'Checked the order'}).status_code == 200
     reset_order('ORD-1006', 'Delayed')
 
 

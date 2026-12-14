@@ -28,6 +28,8 @@ class Settings(BaseSettings):
     # Optional first admin account, created at startup if it does not exist.
     bootstrap_admin_email: str = ''
     bootstrap_admin_password: str = ''
+    # Refunds above this amount need two different staff members to approve them.
+    refund_dual_approval_limit: float = 250.0
     model_config = SettingsConfigDict(env_file='.env', extra='ignore')
 
     

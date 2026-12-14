@@ -74,7 +74,7 @@ def run_case(client, case, titles_to_ids, reviewer_headers=None):
 
     if body.get('status') == 'approval_required':
         # Leave the sample data as it was: reject the pending request.
-        client.post('/api/approve', headers=reviewer_headers or {}, json={'thread_id': thread, 'approved': False})
+        client.post('/api/approve', headers=reviewer_headers or {}, json={'thread_id': thread, 'approved': False, 'reason': 'Checked the order'})
     return {'id': case['id'], 'category': case['category'], 'question': case['question'],
             'answer': answer, 'status': body.get('status'), 'retrieved': retrieved,
             'checks': checks, 'passed': all(checks.values())}

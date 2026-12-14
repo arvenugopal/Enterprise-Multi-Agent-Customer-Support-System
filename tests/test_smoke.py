@@ -36,15 +36,16 @@ def test_policy_question_routes_to_policy_agent(client):
 
 
 def test_refund_needs_human_approval(client, reviewer, reset_order):
-    reset_order('ORD-1006', 'Delayed')
+    # ORD-1008 is under the two-person limit, so one reviewer decides it.
+    reset_order('ORD-1008', 'Processing')
     thread = str(uuid.uuid4())
-    body = ask(client, 'I want a refund for order ORD-1006', thread)
+    body = ask(client, 'I want a refund for order ORD-1008', thread)
     assert body['status'] == 'approval_required'
-    assert body['approval']['order_id'] == 'ORD-1006'
-    r = client.post('/api/approve', headers=reviewer, json={'thread_id': thread, 'approved': True})
+    assert body['approval']['order_id'] == 'ORD-1008'
+    r = client.post('/api/approve', headers=reviewer, json={'thread_id': thread, 'approved': True, 'reason': 'Checked the order'})
     assert r.status_code == 200, r.text
     assert 'approved the refund' in r.json()['answer']
-    reset_order('ORD-1006', 'Delayed')
+    reset_order('ORD-1008', 'Processing')
 
 
 def test_memory_is_thread_scoped(client):

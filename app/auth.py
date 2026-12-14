@@ -83,6 +83,8 @@ def current_user(creds: HTTPAuthorizationCredentials | None = Depends(_bearer)):
 def require_role(*roles):
     def check(user=Depends(current_user)):
         if user['role'] not in roles:
+            from app import audit
+            audit.record('access.denied', 'wrong_role', user['email'], user['role'], None, {'needs': list(roles)})
             raise HTTPException(403, 'Not allowed for your role')
         return user
     return check
