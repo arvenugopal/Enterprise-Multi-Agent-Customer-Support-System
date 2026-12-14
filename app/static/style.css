@@ -6,3 +6,5 @@
 .error{color:#b91c1c;margin:0}
 .queue{max-height:260px;overflow:auto;margin-bottom:18px;font-size:13px}
 .queue button{padding:6px 12px;margin:8px 8px 0 0}
+.queue input{display:block;width:100%;box-sizing:border-box;margin-top:8px;padding:6px 8px;font-size:13px}
+.queue small{display:block}

@@ -1,4 +1,4 @@
-// Support console: sign-in, chat, approvals and the reviewer queue.
+// Support console: sign-in, chat, the reviewer queue and, for admins, the audit log.
 let thread = null;
 let user = null;
 let token = sessionStorage.getItem('token');
@@ -41,6 +41,14 @@ async function refresh() {
     });
   }
   if (isStaff()) await loadQueue();
+  if (user && user.role === 'admin') await loadAudit();
+}
+
+function el(tag, text, cls) {
+  const d = document.createElement(tag);
+  if (text !== undefined) d.textContent = text;
+  if (cls) d.className = cls;
+  return d;
 }
 
 async function loadQueue() {
@@ -55,16 +63,46 @@ async function loadQueue() {
     b.textContent = `${r.order_id} · $${r.amount} · ${r.customer || ''}`;
     const s = document.createElement('small');
     s.textContent = r.own_case ? 'Your own case: another reviewer must decide.' : `Opened by ${r.owner_email || 'unknown'}`;
-    d.append(b, s);
+    const progress = el('small', `Approvals: ${r.approvers.length} of ${r.approvals_needed}` +
+      (r.approvers.length ? ` (${r.approvers.join(', ')})` : ''));
+    d.append(b, s, progress);
     if (!r.own_case) {
-      const yes = document.createElement('button'), no = document.createElement('button');
-      yes.textContent = 'Approve'; no.textContent = 'Reject'; no.className = 'secondary';
-      yes.onclick = () => decide(true, r.thread_id);
-      no.onclick = () => decide(false, r.thread_id);
-      d.append(yes, no);
+      const reason = el('input');
+      reason.placeholder = 'Reason for your decision (required)';
+      reason.maxLength = 500;
+      const no = el('button', 'Reject', 'secondary');
+      no.onclick = () => decide(false, r.thread_id, reason.value);
+      d.append(reason);
+      if (r.i_approved) {
+        d.append(el('small', 'You approved. A second reviewer must approve too.'));
+      } else {
+        const yes = el('button', 'Approve');
+        yes.onclick = () => decide(true, r.thread_id, reason.value);
+        d.append(yes);
+      }
+      d.append(no);
     }
     box.append(d);
   });
+}
+
+async function loadAudit() {
+  const rows = await api('/api/admin/audit?limit=20');
+  const box = $('#audit');
+  box.replaceChildren();
+  rows.forEach((r) => {
+    const d = el('div', undefined, 'event');
+    d.append(el('b', `#${r.seq} ${r.action} · ${r.outcome}`),
+      el('small', `${new Date(r.at).toLocaleString()} · ${r.actor}${r.target ? ' → ' + r.target : ''}`));
+    box.append(d);
+  });
+}
+
+async function verifyAudit() {
+  const v = await api('/api/admin/audit/verify');
+  $('#auditStatus').textContent = v.ok
+    ? `Chain intact: ${v.checked} entries. Latest hash ${v.head.slice(0, 12)}…`
+    : `Chain broken at entry #${v.first_bad_seq}.`;
 }
 
 function render(x) {
@@ -72,9 +110,10 @@ function render(x) {
   if (x.status === 'approval_required') {
     approval.classList.remove('hidden');
     $('#approvalText').textContent = `Order ${x.approval.order_id} · $${x.approval.amount} · ${x.approval.reason}`;
-    // Staff never decide their own case, so the buttons stay in the queue for someone else.
-    $('#approvalButtons').classList.add('hidden');
-    bubble('A reviewer must approve this refund. You will see the decision here.', 'ai');
+    // Decisions are made from the review queue, never on a case you opened.
+    bubble(x.approval.approvals_needed > 1
+      ? 'Two reviewers must approve this refund. You will see the decision here.'
+      : 'A reviewer must approve this refund. You will see the decision here.', 'ai');
   } else {
     approval.classList.add('hidden');
     bubble(x.answer, 'ai');
@@ -92,9 +131,10 @@ $('#form').addEventListener('submit', async (e) => {
   catch (err) { bubble('Error: ' + err.message, 'ai'); }
 });
 
-async function decide(approved, caseId) {
+async function decide(approved, caseId, reason) {
+  if (!reason || reason.trim().length < 3) { alert('Please give a short reason for your decision.'); return; }
   try {
-    const data = await post('/api/approve', { thread_id: caseId, approved });
+    const data = await post('/api/approve', { thread_id: caseId, approved, reason: reason.trim() });
     if (caseId === thread) render(data); else await refresh();
   } catch (err) { bubble('Error: ' + err.message, 'ai'); }
 }
@@ -114,8 +154,10 @@ async function showApp() {
   $('#login').classList.add('hidden');
   $('#app').classList.remove('hidden');
   $('#queueBox').classList.toggle('hidden', !isStaff());
+  $('#auditBox').classList.toggle('hidden', user.role !== 'admin');
   newCase();
   if (isStaff()) await loadQueue();
+  if (user.role === 'admin') await loadAudit();
 }
 
 function signOut() {
@@ -141,6 +183,5 @@ $('#loginForm').addEventListener('submit', async (e) => {
 
 $('#signout').onclick = signOut;
 $('#new').onclick = newCase;
-$('#yes').onclick = () => decide(true, thread);
-$('#no').onclick = () => decide(false, thread);
+$('#verify').onclick = () => verifyAudit().catch((err) => { $('#auditStatus').textContent = err.message; });
 if (token) showApp().catch(signOut);

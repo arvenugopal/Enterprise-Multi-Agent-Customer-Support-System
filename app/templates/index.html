@@ -38,10 +38,6 @@
       <div id="approval" class="approval hidden">
         <strong>Human review required</strong>
         <p id="approvalText"></p>
-        <div id="approvalButtons">
-          <button id="yes">Approve refund</button>
-          <button id="no" class="secondary">Reject</button>
-        </div>
       </div>
       <form id="form">
         <input id="question" placeholder="Ask about your order..." maxlength="2000" required>
@@ -54,9 +50,15 @@
         <h2>Refunds waiting for review</h2>
         <div id="queue" class="queue"></div>
       </div>
+      <div id="auditBox" class="hidden">
+        <h2>Audit log</h2>
+        <button id="verify" class="secondary">Verify chain</button>
+        <p id="auditStatus" class="hint"></p>
+        <div id="audit" class="queue"></div>
+      </div>
       <h2>Agent execution trace</h2>
       <div id="events" class="events">Agent events will appear here.</div>
-      <div class="hint">Customers see only their own orders and cases. Reviewers and admins decide refunds, but never on a case they opened. Refunds change demo data only.</div>
+      <div class="hint">Customers see only their own orders and cases. Reviewers and admins decide refunds with a reason, never on a case they opened, and refunds above the limit need two of them. Refunds change demo data only.</div>
     </aside>
   </main>
 </div>
