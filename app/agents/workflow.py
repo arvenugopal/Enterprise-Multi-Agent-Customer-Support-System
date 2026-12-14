@@ -32,6 +32,8 @@ class State(TypedDict, total=False):
 def classify(q):
     q = q.lower()
     if memory_question(q): return 'memory'
+    # A question about a policy is a policy question, even when it mentions cancelling or refunds.
+    if 'policy' in q: return 'policy'
     if any(x in q for x in ('i want a refund', 'request a refund', 'process a refund', 'issue a refund',
         'initiate a refund', 'refund my', 'refund me', 'money back', 'cancel my order', 'start a refund',
         'refund for order', 'please refund', 'want my money back')): return 'refund'

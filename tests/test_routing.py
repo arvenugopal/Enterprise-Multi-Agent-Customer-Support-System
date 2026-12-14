@@ -13,6 +13,8 @@ from app.services.facts import extract_facts, memory_question
     ('Please refund ORD-1010, it never arrived', 'refund'),
     ('I want my money back', 'refund'),
     ('What is your return window?', 'policy'),
+    ('Can I cancel my order while it is processing? What is the cancellation policy?', 'policy'),
+    ('Cancel my order ORD-1008', 'refund'),
     ('How long does it take to get a refund after approval?', 'policy'),
     ('My item arrived damaged, what should I do? damaged item', 'policy'),
     ('What is my name?', 'memory'),
