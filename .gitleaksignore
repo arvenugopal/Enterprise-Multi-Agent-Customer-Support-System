@@ -1,0 +1,2 @@
+# False positive: an empty JWT_SECRET= in .env.example; the rule ran on into the next line.
+f4f09bbc12ce91015e5bd9f4812e0acf4829a6cb:.env.example:generic-api-key:10
