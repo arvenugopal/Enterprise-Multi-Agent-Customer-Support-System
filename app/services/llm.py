@@ -10,6 +10,9 @@ def chat_model():
                        region_name=settings.aws_region, model_kwargs={'temperature': 0})
 
 def respond(system, question):
+    if settings.local_mode:
+        from app.services.local_mode import mock_respond
+        return mock_respond(system, question)
     output = chat_model().invoke([SystemMessage(content=system), HumanMessage(content=question)]).content
     if isinstance(output, str):
         return output
