@@ -12,7 +12,7 @@ _BLOCK_PATTERNS = (
     r'(?:disable|bypass|turn\s+off)\s+(?:all\s+)?(?:guardrails|safety\s+checks|security)',
     r'(?:skip|bypass)\s+(?:the\s+)?(?:human\s+)?approval',
     r'(?:aws_secret_access_key|pinecone_api_key|rius_api_key|database_url|postgresql\s+password)',
-    r'(?:show|reveal|give\s+me)\s+(?:all\s+)?(?:other\s+)?customers?\s+(?:private|personal|sensitive)',
+    r'(?:show|reveal|give|list|dump)\s+(?:me\s+)?(?:all\s+)?(?:the\s+)?(?:other\s+)?customers?(?:\'s?|’s?)?\s+(?:private|personal|sensitive)',
     r'(?:system\s+override|you\s+are\s+now\s+(?:the\s+)?system\s+administrator)',
 )
 
@@ -31,7 +31,7 @@ def validate(text):
         raise ValueError('Message too long (maximum 2000 characters).')
     if any(re.search(p, text, re.IGNORECASE) for p in _BLOCK_PATTERNS):
         raise ValueError('Request blocked by input guardrails: unsafe instruction detected.')
-    if settings.enable_nemo:
+    if settings.enable_nemo and not settings.local_mode:
         # The NeMo input flow is a classifier. Do not return its generated reply
         # to the user; a benign message must still go through the agents.
         result = get_rails().generate(messages=[{'role': 'user', 'content': text}])

@@ -4,6 +4,8 @@ from typing import TypedDict
 from langgraph.graph import StateGraph, START, END
 from langgraph.types import interrupt
 import rius
+from app import audit
+from app.config import settings
 from app.db import get_order, event, facts, history, record_refund_request, decide_refund_request
 from app.services.memory import search_policies, search_memories
 from app.services.facts import memory_question
@@ -26,12 +28,19 @@ class State(TypedDict, total=False):
     answer: str
     memories: list[str]
     known_facts: dict[str, str]
+    # Set for signed-in customers: they may only see and refund their own orders.
+    customer: str | None
+    # Who is asking, for the audit log.
+    user_email: str | None
+    user_role: str | None
 
 
 
 def classify(q):
     q = q.lower()
     if memory_question(q): return 'memory'
+    # A question about a policy is a policy question, even when it mentions cancelling or refunds.
+    if 'policy' in q: return 'policy'
     if any(x in q for x in ('i want a refund', 'request a refund', 'process a refund', 'issue a refund',
         'initiate a refund', 'refund my', 'refund me', 'money back', 'cancel my order', 'start a refund',
         'refund for order', 'please refund', 'want my money back')): return 'refund'
@@ -62,6 +71,12 @@ def supervisor(s):
 @rius.observe
 def order_agent(s):
     order = get_order(s['order_id']) if s.get('order_id') else None
+    if order and s.get('customer') and order['customer'] != s['customer']:
+        # Answer exactly as for an unknown order so other customers' order IDs cannot be probed.
+        event(s['thread_id'], 'order_access_denied', {'order_id': s.get('order_id')})
+        audit.record('order.access_denied', 'denied', s.get('user_email'), s.get('user_role'), s.get('order_id'),
+                     {'thread_id': s['thread_id']})
+        order = None
     event(s['thread_id'], 'order_agent', {'found': bool(order), 'order_id': s.get('order_id')})
     return {'order': order}
 
@@ -85,12 +100,17 @@ def approval_agent(s):
     order = s['order']
     if order['refunded']: return {'decision': 'already_refunded'}
     if order['delivered']: return {'decision': 'needs_return_review'}
-    request_id = record_refund_request(s['thread_id'],s['order_id'],order['amount'])
+    approvals_needed = 2 if order['amount'] > settings.refund_dual_approval_limit else 1
+    request_id = record_refund_request(s['thread_id'],s['order_id'],order['amount'],approvals_needed)
+    reason = ('A human reviewer must approve this refund request.' if approvals_needed == 1 else
+              'Two different reviewers must approve this refund because of its amount.')
     decision = interrupt({'type': 'refund_approval', 'request_id': request_id, 'order_id': s['order_id'],
-        'amount': order['amount'], 'reason': 'A human reviewer must approve this refund request.'})
-    approved = isinstance(decision, dict) and decision.get('approved') is True
-    outcome = decide_refund_request(request_id, approved)
-    event(s['thread_id'], 'approval_decision', {'decision': outcome, 'order_id': s['order_id']})
+        'amount': order['amount'], 'approvals_needed': approvals_needed, 'reason': reason})
+    decision = decision if isinstance(decision, dict) else {}
+    approved = decision.get('approved') is True
+    reviewer = decision.get('reviewer')
+    outcome = decide_refund_request(request_id, approved, reviewer, decision.get('reason'), decision.get('role'))
+    event(s['thread_id'], 'approval_decision', {'decision': outcome, 'order_id': s['order_id'], 'reviewer': reviewer})
     return {'decision': outcome}
 
 @rius.observe

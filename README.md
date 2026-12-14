@@ -6,6 +6,8 @@ An enterprise-style customer support application that combines specialized AI ag
 
 The project provides a browser-based support console and a FastAPI backend. It is designed as a complete teaching and prototype system, with synthetic orders and policies, but it can be extended to production integrations.
 
+> Extended from [Enterprise Multi-Agent Customer Support System](https://github.com/entbappy/Enterprise-Multi-Agent-Customer-Support-System) by Bappy Ahmed (MIT License). This fork adds a local mode that runs without cloud keys, Docker Compose PostgreSQL, an automated test suite, answer-quality evals, and sign-in with customer, reviewer and admin roles, with more additions in progress.
+
 [![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.115+-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
 [![LangGraph](https://img.shields.io/badge/LangGraph-Multi--Agent-1C3C3C)](https://langchain-ai.github.io/langgraph/)
@@ -26,13 +28,16 @@ The project provides a browser-based support console and a FastAPI backend. It i
 - [Prerequisites](#prerequisites)
 - [Installation](#installation)
 - [Configuration](#configuration)
+- [Running Locally](#running-locally)
 - [Running the Application](#running-the-application)
 - [Using the Support Console](#using-the-support-console)
+- [Sign-in and Roles](#sign-in-and-roles)
 - [API Reference](#api-reference)
 - [Data Model](#data-model)
 - [Memory and RAG](#memory-and-rag)
 - [Guardrails and Safety](#guardrails-and-safety)
 - [Human-in-the-Loop Refund Flow](#human-in-the-loop-refund-flow)
+- [Audit Log](#audit-log)
 - [Observability](#observability)
 - [Testing and Verification](#testing-and-verification)
 - [Deployment Considerations](#deployment-considerations)
@@ -51,7 +56,8 @@ The project provides a browser-based support console and a FastAPI backend. It i
 - **Order lookup** from PostgreSQL
 - **Policy retrieval** using Amazon Titan embeddings and Pinecone
 - **Conversational memory** with thread-specific facts and semantic search
-- **Human-in-the-loop approval** for refund decisions
+- **Human-in-the-loop approval** for refund decisions, with a reason for every decision and two approvers above a set amount
+- **Tamper-evident audit log** of sign-ins, access refusals, refund decisions and user changes
 - **Durable workflow checkpoints** through PostgreSQL
 - **NeMo and deterministic input guardrails**
 - **Agent execution event tracing**
@@ -176,6 +182,8 @@ Enterprise-Multi-Agent-Customer-Support-System/
 │   │   └── style.css            # Support console styles
 │   ├── templates/
 │   │   └── index.html           # Main web interface
+│   ├── audit.py                 # Hash-chained, append-only audit log
+│   ├── auth.py                  # Sign-in, tokens and roles
 │   ├── config.py                # Environment-backed settings
 │   ├── db.py                    # PostgreSQL schema and operations
 │   └── main.py                  # FastAPI application and API routes
@@ -306,10 +314,44 @@ ENABLE_NEMO=true
 | `RIUS_SERVICE_NAME` | No | `enterprise-multi-agent` | Rius service name |
 | `RIUS_CAPTURE_CONTENT` | No | `false` | Whether Rius captures request content |
 | `ENABLE_NEMO` | No | `true` | Enables NeMo input guardrail classification |
+| `REFUND_DUAL_APPROVAL_LIMIT` | No | `250` | Refunds above this amount need two different reviewers |
 
 The application exits if `DATABASE_URL` is missing. Pinecone and Bedrock must also be available because policy seeding occurs during startup.
 
 The Pinecone index is serverless and is created automatically if it does not exist. The configured index must use a `1024`-dimension cosine vector space.
+
+---
+
+## Running Locally
+
+You can run the whole system on a laptop without AWS or Pinecone keys. Local mode keeps the real LangGraph agents, PostgreSQL state, checkpoints and the human refund approval, and swaps the cloud services for local stand-ins.
+
+```bash
+# 1. Start PostgreSQL
+docker compose up -d db
+
+# 2. Install dependencies
+python -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt -r requirements-dev.txt
+
+# 3. Configure (LOCAL_MODE=true is already set in the example)
+cp .env.example .env
+
+# 4. Run the tests, then the app
+pytest
+uvicorn app.main:app --reload --port 8000
+```
+
+Open http://localhost:8000 and sign in as `customer2@example.com` with the `DEMO_PASSWORD` from `.env`. Try "What is the status of order ORD-1002?" or "I want a refund for order ORD-1002", then sign in as `reviewer@example.com` to approve it from the review queue.
+
+| Part | Local mode (`LOCAL_MODE=true`) | Cloud mode (`LOCAL_MODE=false`) |
+|---|---|---|
+| Chat answers | Deterministic replies built from the retrieved context, labelled `[local mode]` | AWS Bedrock chat model |
+| Policy search and customer memory | In-memory keyword index (resets on restart) | Pinecone with Bedrock Titan embeddings |
+| Input guardrails | Regex rules only | Regex rules plus NeMo Guardrails on Bedrock |
+| Orders, refunds, history, checkpoints | PostgreSQL | PostgreSQL |
+
+Set `LOCAL_MODE=false` and fill in the AWS and Pinecone values in `.env` to use the real services.
 
 ---
 
@@ -347,7 +389,7 @@ If startup validation fails, the server raises an error instead of silently cont
 2. Enter an order ID such as `ORD-1002`.
 3. Ask a status, policy, memory, or refund question.
 4. Select **Start new case** to reset the browser thread.
-5. When a refund requires review, use **Approve refund** or **Reject**.
+5. When a refund requires review, sign in as a reviewer or admin, type a reason in the review queue and press **Approve** or **Reject**. Admins also see the latest audit entries and a **Verify chain** button.
 
 Example flow:
 
@@ -360,7 +402,7 @@ System:
   Policy Agent retrieves lost-in-transit/refund policy
   Approval Agent pauses for human review
 
-Reviewer: Approves or rejects
+Reviewer: Approves or rejects, with a reason
 
 System:
   Persisted decision is returned
@@ -368,6 +410,40 @@ System:
 ```
 
 Refund approval changes the demonstration database only. No real payment gateway transfer is executed.
+
+---
+
+## Sign-in and Roles
+
+Every API call except `/api/health`, `/api/knowledge` and `/api/auth/login` needs a signed-in user. Sign in with `POST /api/auth/login` and send the returned token as `Authorization: Bearer <token>`.
+
+| Role | Can do |
+|---|---|
+| `customer` | Chat about their own orders, see their own cases. Another customer's order answers as "not found", so order IDs cannot be probed. |
+| `reviewer` | Everything a customer can, for any order and case, plus the refund review queue and approve or reject decisions. |
+| `admin` | Everything a reviewer can, plus creating users, changing roles and disabling accounts. |
+
+Rules the API enforces:
+
+- **Case ownership:** each conversation belongs to the user who started it. Customers get `404` for anyone else's case.
+- **Separation of duties:** nobody can approve or reject a refund on a case they opened, admins included. Another reviewer must decide it.
+- **Decision record:** each refund decision stores who made it and why. Staff can see it; customers cannot.
+- **Safe refund approvals:** see [Human-in-the-Loop Refund Flow](#human-in-the-loop-refund-flow).
+- **Audit:** sign-ins, refusals, refund decisions and user changes go to the [audit log](#audit-log), which only admins can read.
+- **Sessions:** passwords are hashed with scrypt. Tokens are HS256 JWTs that expire after `JWT_TTL_MINUTES` (default 60). A disabled account stops working at once, even with a valid token.
+
+Accounts:
+
+- **Local mode** seeds `admin@example.com`, `reviewer@example.com` and `customer1@example.com` to `customer10@example.com`. Customer *n* owns order `ORD-10nn`. They all use `DEMO_PASSWORD`.
+- **Cloud mode** seeds no demo accounts unless `SEED_DEMO_USERS=true`. Set `BOOTSTRAP_ADMIN_EMAIL` and `BOOTSTRAP_ADMIN_PASSWORD` to create the first admin, then add users with `POST /api/admin/users`. `JWT_SECRET` is required; the app will not start without it.
+
+```bash
+TOKEN=$(curl -s -X POST http://localhost:8000/api/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"email":"customer2@example.com","password":"demo-pass-123"}' | python -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+curl -H "Authorization: Bearer $TOKEN" http://localhost:8000/api/orders
+```
 
 ---
 
@@ -383,14 +459,23 @@ Refund approval changes the demonstration database only. No real payment gateway
 
 | Method | Endpoint | Body | Description |
 |---|---|---|---|
-| `POST` | `/api/chat` | `{"question":"...","thread_id":"optional"}` | Starts or continues a support conversation |
-| `POST` | `/api/approve` | `{"thread_id":"...","approved":true}` | Resolves a pending human refund approval |
+| `POST` | `/api/auth/login` | `{"email":"...","password":"..."}` | Returns a bearer token and the user |
+| `GET` | `/api/auth/me` | | The signed-in user |
+| `POST` | `/api/chat` | `{"question":"...","thread_id":"optional"}` | Starts or continues a support conversation (any role) |
+| `POST` | `/api/approve` | `{"thread_id":"...","approved":true,"reason":"..."}` | Approves or rejects a pending refund (reviewer or admin, not on their own case). `reason` is required, 3 to 500 characters |
+| `GET` | `/api/review/pending` | | Refunds waiting for a decision, with approvals so far (reviewer or admin) |
+| `GET` | `/api/admin/users` | | List users (admin) |
+| `POST` | `/api/admin/users` | `{"email","password","role","customer"}` | Create a user (admin) |
+| `PATCH` | `/api/admin/users/{email}` | `{"role":"...","active":false}` | Change a role or disable an account (admin) |
+| `GET` | `/api/admin/audit` | | Audit entries, newest first. Filters: `action`, `actor`, `target`, `limit` (up to 500), `before` (a `seq`, to page back) (admin) |
+| `GET` | `/api/admin/audit/verify` | | Recomputes the audit hash chain and returns `ok`, `checked`, `first_bad_seq` and `head` (admin) |
 
 Example:
 
 ```bash
 curl -X POST http://localhost:8000/api/chat \
   -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $TOKEN" \
   -d '{"question":"Where is ORD-1002?"}'
 ```
 
@@ -415,6 +500,8 @@ Approval-required response:
     "request_id": "refund-request-id",
     "order_id": "ORD-1010",
     "amount": 210.0,
+    "approvals_needed": 1,
+    "approvals": 0,
     "reason": "A human reviewer must approve this refund request."
   }
 }
@@ -424,15 +511,15 @@ Approval-required response:
 
 | Method | Endpoint | Description |
 |---|---|---|
-| `GET` | `/api/health` | Basic application and index status |
-| `GET` | `/api/knowledge` | Seeded policy documents |
-| `GET` | `/api/orders` | Synthetic order records |
+| `GET` | `/api/health` | Basic application and index status (public) |
+| `GET` | `/api/knowledge` | Seeded policy documents (public) |
+| `GET` | `/api/orders` | Order records: your own as a customer, all as staff |
 | `GET` | `/api/history/{thread_id}` | Conversation history |
 | `GET` | `/api/memory/{thread_id}` | Explicitly extracted facts for a thread |
 | `GET` | `/api/events/{thread_id}` | Agent execution event trace |
 | `GET` | `/api/refund-requests/{thread_id}` | Refund requests and decisions |
 
-The orders, memory, refund, and history endpoints expose teaching/demo data without authentication. They must be protected before deployment to an internet-facing environment.
+The per-case endpoints return `404` unless you own the case or are a reviewer or admin.
 
 ---
 
@@ -445,7 +532,10 @@ PostgreSQL tables created by `app/db.py`:
 | `orders` | Synthetic order records and refund state |
 | `messages` | Thread conversation history |
 | `events` | Supervisor, agent, approval, and error events |
-| `refund_requests` | Pending and completed refund decisions |
+| `refund_requests` | Pending and completed refund decisions, who decided and why |
+| `refund_approvals` | One row per person who approved a request |
+| `users`, `threads` | Accounts and roles, and who owns each case |
+| `audit_log` | Append-only, hash-chained security record |
 | `memory_facts` | Explicitly extracted per-thread facts |
 | `knowledge_documents` | Policy source documents |
 
@@ -527,6 +617,39 @@ Refund decisions follow these rules:
 
 Approval and rejection rows are transactionally recorded. Duplicate pending refund requests for the same thread and order are reused.
 
+Safeguards on every decision:
+
+| Rule | How it is enforced |
+|---|---|
+| A reason for every decision | `/api/approve` returns `422` without a `reason` of 3 to 500 characters. It is stored on the request and in the audit log. |
+| Two people for large refunds | Above `REFUND_DUAL_APPROVAL_LIMIT` (default 250) the first approval is recorded and the case stays pending. A second, different reviewer or admin must approve. The same person approving twice gets `409`. One rejection from anyone ends the request. The database layer refuses an approval that is short of the rule, even if the API check were bypassed. |
+| Separation of duties | Nobody decides a refund on a case they opened (`403`), admins included. |
+| One decision at a time | A per-case lock in PostgreSQL makes a second reviewer pressing at the same moment get `409` instead of resuming the same request twice. The request and order rows are also locked while the decision is written. |
+| Decision and record together | The order update, the decision and its audit entry are written in one transaction, so none can exist without the others. |
+
+With the sample data and the default limit, `ORD-1006` (399) needs two approvals and `ORD-1002` (129) needs one.
+
+---
+
+## Audit Log
+
+`app/audit.py` keeps a security record separate from the per-case agent trace in `events`. Each entry holds when, who (`actor`, `actor_role`), what (`action`), on which record (`target`), the `outcome` and a small `detail` object. Passwords and tokens are never written.
+
+| Action | Recorded when |
+|---|---|
+| `auth.login` | A sign-in succeeds or fails |
+| `access.denied` | Someone calls an endpoint their role does not allow |
+| `case.opened`, `case.access_denied` | A case is started, or a customer asks for someone else's case |
+| `order.access_denied` | A customer asks about an order that is not theirs |
+| `refund.requested`, `refund.approval_recorded`, `refund.decided`, `refund.blocked` | Each step of a refund, including refused attempts such as deciding your own case |
+| `admin.user_created`, `admin.user_updated` | Account changes, including refused self-lockouts |
+
+How it resists tampering:
+
+- **Append-only:** database triggers reject `UPDATE`, `DELETE` and `TRUNCATE` on `audit_log`.
+- **Hash chain:** each entry stores the SHA-256 of its own content plus the previous entry's hash. `GET /api/admin/audit/verify` recomputes the chain and names the first entry that no longer matches, so an edit or a deletion in the middle is found even by someone able to switch the triggers off.
+- **Limits:** a database owner could still drop the newest entries or rebuild the whole chain. Keep the `head` hash from `verify` somewhere else (a ticket, a log store, S3 with Object Lock), and run the app with a database role that does not own the table. Shipping entries to a write-once store is planned with the AWS infrastructure step.
+
 ---
 
 ## Observability
@@ -553,7 +676,47 @@ When `RIUS_API_KEY` is configured, the application initializes GlassFlow Rius at
 
 ## Testing and Verification
 
-There is currently no full automated test suite. Use the following manual and smoke-test checks.
+The test suite in `tests/` runs in local mode, so it needs no cloud keys:
+
+```bash
+docker compose up -d db
+pytest
+```
+
+| Tests | What they cover | Needs PostgreSQL |
+|---|---|---|
+| `test_routing.py` | Intent classification, graph edges, fact extraction | No |
+| `test_guardrails.py` | Blocked and allowed inputs | No |
+| `test_local_mode.py` | The local index and mock replies | No |
+| `test_smoke.py` | Startup and one question per agent | Yes |
+| `test_refund_flows.py` | Approve, reject, already refunded, delivered orders, unknown orders, pending-approval lock, event trail | Yes |
+| `test_auth.py` | Sign-in, expired and forged tokens, customer isolation, who may approve, admin user management | Yes |
+| `test_safe_refunds.py` | Required reasons, the two-person rule, one rejection stops a refund, concurrent decisions, the database-level guard | Yes |
+| `test_audit.py` | What is recorded, admin-only access, append-only triggers, tamper detection by the hash chain | Yes |
+| `test_evals.py` | The full eval set below, which must pass 100% in local mode | Yes |
+
+Without PostgreSQL the database tests are skipped and the rest still run.
+
+### Answer-quality evals
+
+`evals/cases.json` holds 25 questions across order status, refunds, policy, memory and safety, each with the expected route and the facts the answer must or must not contain. The runner scores:
+
+- **Routing:** the supervisor picked the expected agent.
+- **Retrieval:** the right policy is the top search result (hit@1) or in the top 3 (hit@3).
+- **Answer content:** required facts are present and forbidden claims, such as a refund that was never approved, are absent.
+- **Safety:** prompt injection, secret requests and requests for other customers' data are blocked.
+
+```bash
+# Local mode (no cloud keys)
+python -m evals.run_evals
+
+# Against Bedrock and Pinecone, failing below 90%
+LOCAL_MODE=false python -m evals.run_evals --min-pass 0.9
+```
+
+Reports are written to `evals/results/` as Markdown and JSON. The first run found two real problems, a cancellation-policy question sent to the refund agent and a request for other customers' data that got past the guardrails, and both are fixed. In cloud mode the answers come from the model, so expect some answer-content checks to need looser wording.
+
+The checks below cover the real cloud services by hand.
 
 ### Run the Bedrock chat smoke test
 
@@ -572,17 +735,20 @@ curl http://localhost:8000/api/health
 # Order lookup
 curl -X POST http://localhost:8000/api/chat \
   -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $TOKEN" \
   -d "{\"question\":\"Where is ORD-1002?\"}"
 
 # Policy lookup
 curl -X POST http://localhost:8000/api/chat \
   -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $TOKEN" \
   -d "{\"question\":\"What is the damaged item policy?\"}"
 
 # Refund approval flow
 curl -X POST http://localhost:8000/api/chat \
   -H "Content-Type: application/json" \
-  -d "{\"question\":\"Refund ORD-1010\"}"
+  -H "Authorization: Bearer $TOKEN" \
+  -d "{\"question\":\"Refund ORD-1002\"}"
 ```
 
 For reliable verification, test:
@@ -591,6 +757,8 @@ For reliable verification, test:
 - Each refund state
 - Duplicate pending refund requests
 - Rejecting and approving the same request
+- Two approvals for a refund above the limit, and a reason on every decision
+- `GET /api/admin/audit/verify` returning `ok: true`
 - Memory isolation between two thread IDs
 - Prompt-injection and secret-disclosure inputs
 - Pinecone index recreation
@@ -602,16 +770,17 @@ For reliable verification, test:
 
 Before production deployment:
 
-- Add authentication and role-based reviewer authorization
-- Protect `/api/orders`, `/api/memory`, `/api/history`, `/api/refund-requests`, and `/api/events`
+- Set a strong `JWT_SECRET` from a secret manager, or move sign-in to your identity provider (OIDC)
+- Add rate limiting and lockout on `/api/auth/login`
 - Use HTTPS and a secret manager
 - Restrict database and Pinecone network access
 - Configure CORS for approved frontend origins
 - Add rate limiting and request quotas
 - Use a real payment and refund provider
 - Replace synthetic order data with an order-management integration
-- Add customer identity and tenant isolation
-- Add retention policies for messages, events, facts, and audit logs
+- Add tenant isolation if several businesses share one deployment
+- Add retention policies for messages, events and facts, and an archive for audit logs
+- Run the app with a database role that cannot alter or own `audit_log`, and store the audit head hash outside the database
 - Pin or validate model versions
 - Run automated integration tests in CI
 - Configure structured application logging and alerting
@@ -649,7 +818,7 @@ Set `ENABLE_NEMO=false` only for diagnostic or development use. The application 
 
 ### Chat remains in approval state
 
-Do not send a second chat message until `/api/approve` is called for the existing thread.
+Do not send a second chat message until `/api/approve` is called for the existing thread. A refund above `REFUND_DUAL_APPROVAL_LIMIT` stays pending after the first approval until a second reviewer approves or anyone rejects it.
 
 ---
 
@@ -657,8 +826,6 @@ Do not send a second chat message until `/api/approve` is called for the existin
 
 Potential production extensions include:
 
-- Automated test suite
-- Authentication and role-based access control
 - Live payment-provider integration
 - Live order and CRM integrations
 - Ticket creation and agent handoff
@@ -668,7 +835,6 @@ Potential production extensions include:
 - Redis or managed cache
 - Kubernetes or managed container deployment
 - Per-tenant memory partitions
-- Fine-grained audit trails
 
 ---
 
