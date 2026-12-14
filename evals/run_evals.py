@@ -44,7 +44,7 @@ def _intent(client, thread_id):
     return None
 
 
-def run_case(client, case, titles_to_ids):
+def run_case(client, case, titles_to_ids, reviewer_headers=None):
     from app.services.memory import search_policies
     exp, thread, checks = case['expect'], str(uuid.uuid4()), {}
     for turn in case.get('setup', []):
@@ -74,7 +74,7 @@ def run_case(client, case, titles_to_ids):
 
     if body.get('status') == 'approval_required':
         # Leave the sample data as it was: reject the pending request.
-        client.post('/api/approve', json={'thread_id': thread, 'approved': False})
+        client.post('/api/approve', headers=reviewer_headers or {}, json={'thread_id': thread, 'approved': False})
     return {'id': case['id'], 'category': case['category'], 'question': case['question'],
             'answer': answer, 'status': body.get('status'), 'retrieved': retrieved,
             'checks': checks, 'passed': all(checks.values())}
@@ -86,7 +86,18 @@ def run(cases=None):
     cases = cases or load_cases()
     titles = _policy_ids()
     with TestClient(app) as client:
-        return [run_case(client, c, titles) for c in cases]
+        client.headers.update(login(client, os.environ.get('EVAL_STAFF_EMAIL', 'admin@example.com')))
+        reviewer = login(client, os.environ.get('EVAL_REVIEWER_EMAIL', 'reviewer@example.com'))
+        return [run_case(client, c, titles, reviewer) for c in cases]
+
+
+def login(client, email):
+    """Sign in with EVAL_PASSWORD, or DEMO_PASSWORD for the local demo accounts."""
+    from app.config import settings
+    password = os.environ.get('EVAL_PASSWORD', settings.demo_password)
+    r = client.post('/api/auth/login', json={'email': email, 'password': password})
+    r.raise_for_status()
+    return {'Authorization': f"Bearer {r.json()['access_token']}"}
 
 
 def summarize(results):

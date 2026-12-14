@@ -5,6 +5,8 @@ os.environ.setdefault('DATABASE_URL', 'postgresql://support:support@localhost:54
 os.environ['LOCAL_MODE'] = 'true'
 os.environ['ENABLE_NEMO'] = 'false'
 os.environ['RIUS_API_KEY'] = ''
+os.environ['SEED_DEMO_USERS'] = 'true'
+os.environ.setdefault('DEMO_PASSWORD', 'demo-pass-123')
 
 import psycopg  # noqa: E402
 import pytest  # noqa: E402
@@ -26,7 +28,33 @@ def client():
     from fastapi.testclient import TestClient
     from app.main import app
     with TestClient(app) as c:
+        # Requests are made as the demo admin unless a test passes other headers.
+        c.headers.update(login_headers(c, 'admin@example.com'))
         yield c
+
+
+def login_headers(client, email, password=None):
+    r = client.post('/api/auth/login', json={'email': email, 'password': password or os.environ['DEMO_PASSWORD']},
+                    headers={'Authorization': ''})
+    assert r.status_code == 200, r.text
+    return {'Authorization': f"Bearer {r.json()['access_token']}"}
+
+
+@pytest.fixture(scope='session')
+def reviewer(client):
+    return login_headers(client, 'reviewer@example.com')
+
+
+@pytest.fixture(scope='session')
+def customer2(client):
+    """Owner of ORD-1002 in the sample data."""
+    return login_headers(client, 'customer2@example.com')
+
+
+@pytest.fixture(scope='session')
+def customer6(client):
+    """Owner of ORD-1006 in the sample data."""
+    return login_headers(client, 'customer6@example.com')
 
 
 @pytest.fixture

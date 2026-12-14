@@ -35,13 +35,13 @@ def test_policy_question_routes_to_policy_agent(client):
     assert 'policy_agent' in kinds(client, body['thread_id'])
 
 
-def test_refund_needs_human_approval(client, reset_order):
+def test_refund_needs_human_approval(client, reviewer, reset_order):
     reset_order('ORD-1006', 'Delayed')
     thread = str(uuid.uuid4())
     body = ask(client, 'I want a refund for order ORD-1006', thread)
     assert body['status'] == 'approval_required'
     assert body['approval']['order_id'] == 'ORD-1006'
-    r = client.post('/api/approve', json={'thread_id': thread, 'approved': True})
+    r = client.post('/api/approve', headers=reviewer, json={'thread_id': thread, 'approved': True})
     assert r.status_code == 200, r.text
     assert 'approved the refund' in r.json()['answer']
     reset_order('ORD-1006', 'Delayed')
