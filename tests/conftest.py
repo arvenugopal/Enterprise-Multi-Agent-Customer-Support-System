@@ -24,6 +24,9 @@ def _db_reachable(url):
 def client():
     url = os.environ['DATABASE_URL']
     if not _db_reachable(url):
+        # In CI a missing database is a failure, not a reason to skip half the suite.
+        if os.environ.get('REQUIRE_DB') == '1':
+            pytest.fail(f'PostgreSQL not reachable at {url}')
         pytest.skip(f'PostgreSQL not reachable at {url}; run `docker compose up -d db`')
     from fastapi.testclient import TestClient
     from app.main import app

@@ -1,4 +1,8 @@
+from urllib.parse import quote
+
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
 
 class Settings(BaseSettings):
     aws_access_key_id: str = ''
@@ -12,6 +16,14 @@ class Settings(BaseSettings):
     pinecone_cloud: str = 'aws'
     pinecone_region: str = 'us-east-1'
     database_url: str = ''
+    # On AWS the database password comes from Secrets Manager as its own variable, so
+    # DATABASE_URL can be built from these parts instead of being stored whole.
+    db_host: str = ''
+    db_port: int = 5432
+    db_name: str = 'support'
+    db_user: str = ''
+    db_password: str = ''
+    db_sslmode: str = 'require'
     rius_api_key: str = ''
     rius_service_name: str = 'enterprise-multi-agent'
     rius_capture_content: bool = False
@@ -30,7 +42,18 @@ class Settings(BaseSettings):
     bootstrap_admin_password: str = ''
     # Refunds above this amount need two different staff members to approve them.
     refund_dual_approval_limit: float = 250.0
+    # Copies of the audit log: an S3 bucket with Object Lock, or a local folder for testing.
+    audit_export_bucket: str = ''
+    audit_export_prefix: str = 'audit/'
+    audit_export_dir: str = ''
     model_config = SettingsConfigDict(env_file='.env', extra='ignore')
+
+    @model_validator(mode='after')
+    def _database_url_from_parts(self):
+        if not self.database_url and self.db_host and self.db_user:
+            self.database_url = (f'postgresql://{quote(self.db_user, safe="")}:{quote(self.db_password, safe="")}'
+                                 f'@{self.db_host}:{self.db_port}/{quote(self.db_name, safe="")}?sslmode={self.db_sslmode}')
+        return self
 
     
 settings=Settings()
