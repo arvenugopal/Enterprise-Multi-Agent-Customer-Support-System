@@ -6,7 +6,7 @@ An enterprise-style customer support application that combines specialized AI ag
 
 The project provides a browser-based support console and a FastAPI backend. It is designed as a complete teaching and prototype system, with synthetic orders and policies, but it can be extended to production integrations.
 
-> Extended from [Enterprise Multi-Agent Customer Support System](https://github.com/entbappy/Enterprise-Multi-Agent-Customer-Support-System) by Bappy Ahmed (MIT License). This fork adds a local mode that runs without cloud keys, Docker Compose PostgreSQL, an automated test suite and answer-quality evals, with more additions in progress.
+> Extended from [Enterprise Multi-Agent Customer Support System](https://github.com/entbappy/Enterprise-Multi-Agent-Customer-Support-System) by Bappy Ahmed (MIT License). This fork adds a local mode that runs without cloud keys, Docker Compose PostgreSQL, an automated test suite, answer-quality evals, and sign-in with customer, reviewer and admin roles, with more additions in progress.
 
 [![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.115+-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
@@ -31,6 +31,7 @@ The project provides a browser-based support console and a FastAPI backend. It i
 - [Running Locally](#running-locally)
 - [Running the Application](#running-the-application)
 - [Using the Support Console](#using-the-support-console)
+- [Sign-in and Roles](#sign-in-and-roles)
 - [API Reference](#api-reference)
 - [Data Model](#data-model)
 - [Memory and RAG](#memory-and-rag)
@@ -336,7 +337,7 @@ pytest
 uvicorn app.main:app --reload --port 8000
 ```
 
-Open http://localhost:8000 and try "What is the status of order ORD-1002?" or "I want a refund for order ORD-1006".
+Open http://localhost:8000 and sign in as `customer2@example.com` with the `DEMO_PASSWORD` from `.env`. Try "What is the status of order ORD-1002?" or "I want a refund for order ORD-1002", then sign in as `reviewer@example.com` to approve it from the review queue.
 
 | Part | Local mode (`LOCAL_MODE=true`) | Cloud mode (`LOCAL_MODE=false`) |
 |---|---|---|
@@ -407,6 +408,38 @@ Refund approval changes the demonstration database only. No real payment gateway
 
 ---
 
+## Sign-in and Roles
+
+Every API call except `/api/health`, `/api/knowledge` and `/api/auth/login` needs a signed-in user. Sign in with `POST /api/auth/login` and send the returned token as `Authorization: Bearer <token>`.
+
+| Role | Can do |
+|---|---|
+| `customer` | Chat about their own orders, see their own cases. Another customer's order answers as "not found", so order IDs cannot be probed. |
+| `reviewer` | Everything a customer can, for any order and case, plus the refund review queue and approve or reject decisions. |
+| `admin` | Everything a reviewer can, plus creating users, changing roles and disabling accounts. |
+
+Rules the API enforces:
+
+- **Case ownership:** each conversation belongs to the user who started it. Customers get `404` for anyone else's case.
+- **Separation of duties:** nobody can approve or reject a refund on a case they opened, admins included. Another reviewer must decide it.
+- **Decision record:** each refund decision stores who made it. Staff can see it; customers cannot.
+- **Sessions:** passwords are hashed with scrypt. Tokens are HS256 JWTs that expire after `JWT_TTL_MINUTES` (default 60). A disabled account stops working at once, even with a valid token.
+
+Accounts:
+
+- **Local mode** seeds `admin@example.com`, `reviewer@example.com` and `customer1@example.com` to `customer10@example.com`. Customer *n* owns order `ORD-10nn`. They all use `DEMO_PASSWORD`.
+- **Cloud mode** seeds no demo accounts unless `SEED_DEMO_USERS=true`. Set `BOOTSTRAP_ADMIN_EMAIL` and `BOOTSTRAP_ADMIN_PASSWORD` to create the first admin, then add users with `POST /api/admin/users`. `JWT_SECRET` is required; the app will not start without it.
+
+```bash
+TOKEN=$(curl -s -X POST http://localhost:8000/api/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"email":"customer2@example.com","password":"demo-pass-123"}' | python -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+
+curl -H "Authorization: Bearer $TOKEN" http://localhost:8000/api/orders
+```
+
+---
+
 ## API Reference
 
 ### Web Interface
@@ -419,14 +452,21 @@ Refund approval changes the demonstration database only. No real payment gateway
 
 | Method | Endpoint | Body | Description |
 |---|---|---|---|
-| `POST` | `/api/chat` | `{"question":"...","thread_id":"optional"}` | Starts or continues a support conversation |
-| `POST` | `/api/approve` | `{"thread_id":"...","approved":true}` | Resolves a pending human refund approval |
+| `POST` | `/api/auth/login` | `{"email":"...","password":"..."}` | Returns a bearer token and the user |
+| `GET` | `/api/auth/me` | | The signed-in user |
+| `POST` | `/api/chat` | `{"question":"...","thread_id":"optional"}` | Starts or continues a support conversation (any role) |
+| `POST` | `/api/approve` | `{"thread_id":"...","approved":true}` | Resolves a pending refund (reviewer or admin, not on their own case) |
+| `GET` | `/api/review/pending` | | Refunds waiting for a decision (reviewer or admin) |
+| `GET` | `/api/admin/users` | | List users (admin) |
+| `POST` | `/api/admin/users` | `{"email","password","role","customer"}` | Create a user (admin) |
+| `PATCH` | `/api/admin/users/{email}` | `{"role":"...","active":false}` | Change a role or disable an account (admin) |
 
 Example:
 
 ```bash
 curl -X POST http://localhost:8000/api/chat \
   -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $TOKEN" \
   -d '{"question":"Where is ORD-1002?"}'
 ```
 
@@ -460,15 +500,15 @@ Approval-required response:
 
 | Method | Endpoint | Description |
 |---|---|---|
-| `GET` | `/api/health` | Basic application and index status |
-| `GET` | `/api/knowledge` | Seeded policy documents |
-| `GET` | `/api/orders` | Synthetic order records |
+| `GET` | `/api/health` | Basic application and index status (public) |
+| `GET` | `/api/knowledge` | Seeded policy documents (public) |
+| `GET` | `/api/orders` | Order records: your own as a customer, all as staff |
 | `GET` | `/api/history/{thread_id}` | Conversation history |
 | `GET` | `/api/memory/{thread_id}` | Explicitly extracted facts for a thread |
 | `GET` | `/api/events/{thread_id}` | Agent execution event trace |
 | `GET` | `/api/refund-requests/{thread_id}` | Refund requests and decisions |
 
-The orders, memory, refund, and history endpoints expose teaching/demo data without authentication. They must be protected before deployment to an internet-facing environment.
+The per-case endpoints return `404` unless you own the case or are a reviewer or admin.
 
 ---
 
@@ -603,6 +643,7 @@ pytest
 | `test_local_mode.py` | The local index and mock replies | No |
 | `test_smoke.py` | Startup and one question per agent | Yes |
 | `test_refund_flows.py` | Approve, reject, already refunded, delivered orders, unknown orders, pending-approval lock, event trail | Yes |
+| `test_auth.py` | Sign-in, expired and forged tokens, customer isolation, who may approve, admin user management | Yes |
 | `test_evals.py` | The full eval set below, which must pass 100% in local mode | Yes |
 
 Without PostgreSQL the database tests are skipped and the rest still run.
@@ -645,17 +686,20 @@ curl http://localhost:8000/api/health
 # Order lookup
 curl -X POST http://localhost:8000/api/chat \
   -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $TOKEN" \
   -d "{\"question\":\"Where is ORD-1002?\"}"
 
 # Policy lookup
 curl -X POST http://localhost:8000/api/chat \
   -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $TOKEN" \
   -d "{\"question\":\"What is the damaged item policy?\"}"
 
 # Refund approval flow
 curl -X POST http://localhost:8000/api/chat \
   -H "Content-Type: application/json" \
-  -d "{\"question\":\"Refund ORD-1010\"}"
+  -H "Authorization: Bearer $TOKEN" \
+  -d "{\"question\":\"Refund ORD-1002\"}"
 ```
 
 For reliable verification, test:
@@ -675,15 +719,15 @@ For reliable verification, test:
 
 Before production deployment:
 
-- Add authentication and role-based reviewer authorization
-- Protect `/api/orders`, `/api/memory`, `/api/history`, `/api/refund-requests`, and `/api/events`
+- Set a strong `JWT_SECRET` from a secret manager, or move sign-in to your identity provider (OIDC)
+- Add rate limiting and lockout on `/api/auth/login`
 - Use HTTPS and a secret manager
 - Restrict database and Pinecone network access
 - Configure CORS for approved frontend origins
 - Add rate limiting and request quotas
 - Use a real payment and refund provider
 - Replace synthetic order data with an order-management integration
-- Add customer identity and tenant isolation
+- Add tenant isolation if several businesses share one deployment
 - Add retention policies for messages, events, facts, and audit logs
 - Pin or validate model versions
 - Run automated integration tests in CI
