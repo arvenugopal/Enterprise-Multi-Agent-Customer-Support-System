@@ -31,7 +31,7 @@ def validate(text):
         raise ValueError('Message too long (maximum 2000 characters).')
     if any(re.search(p, text, re.IGNORECASE) for p in _BLOCK_PATTERNS):
         raise ValueError('Request blocked by input guardrails: unsafe instruction detected.')
-    if settings.enable_nemo:
+    if settings.enable_nemo and not settings.local_mode:
         # The NeMo input flow is a classifier. Do not return its generated reply
         # to the user; a benign message must still go through the agents.
         result = get_rails().generate(messages=[{'role': 'user', 'content': text}])
