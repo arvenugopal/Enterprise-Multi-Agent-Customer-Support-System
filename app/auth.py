@@ -73,7 +73,7 @@ def current_user(creds: HTTPAuthorizationCredentials | None = Depends(_bearer)):
     try:
         claims = jwt.decode(creds.credentials, jwt_secret(), algorithms=['HS256'], options={'require': ['exp', 'sub']})
     except jwt.PyJWTError:
-        raise HTTPException(401, 'Invalid or expired session', headers={'WWW-Authenticate': 'Bearer'})
+        raise HTTPException(401, 'Invalid or expired session', headers={'WWW-Authenticate': 'Bearer'}) from None
     user = get_user(claims['sub'])
     if not user or not user['active']:
         raise HTTPException(401, 'Account not active', headers={'WWW-Authenticate': 'Bearer'})

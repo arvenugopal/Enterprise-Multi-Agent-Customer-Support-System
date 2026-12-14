@@ -1,5 +1,5 @@
 """FastAPI API: real cloud services, durable conversation, isolated Pinecone memory, role-based access."""
-import uuid, json, logging
+import uuid, logging
 from pathlib import Path
 import rius
 from langgraph.checkpoint.postgres import PostgresSaver
@@ -14,10 +14,10 @@ from app.db import (init, connect, message, event, policies, history, save_fact,
                     list_users, create_user, update_user, pending_refund_requests, get_refund_request,
                     refund_approvers, add_refund_approval, decision_lock, Busy)
 from app.auth import (current_user, require_role, is_staff, authenticate, issue_token, hash_password, seed_users,
-                      jwt_secret, public, ROLES)
+                      jwt_secret, public)
 from app.services.guardrails import validate
 from app.services.facts import extract_facts
-from app.services.memory import seed_policies, upsert_fact, index
+from app.services.memory import seed_policies, upsert_fact
 from app.agents.workflow import build
 
 
@@ -158,7 +158,7 @@ def chat(req: ChatRequest, user=Depends(current_user)):
     except Exception as e:
         logging.getLogger(__name__).exception('Chat workflow failed')
         event(thread,'error',{'error_type':type(e).__name__,'message':str(e)[:300]})
-        raise HTTPException(500,'Workflow failed; inspect server logs and /api/events/{thread_id}.')
+        raise HTTPException(500,'Workflow failed; inspect server logs and /api/events/{thread_id}.') from e
 
 
 @app.post('/api/approve')
@@ -192,9 +192,9 @@ def approve(req: ApprovalRequest, user=Depends(require_role('reviewer', 'admin')
                                 config={'configurable':{'thread_id':req.thread_id}})
             except Exception:
                 logging.getLogger(__name__).exception('Approval workflow failed')
-                raise HTTPException(500,'Approval failed; inspect server logs.')
+                raise HTTPException(500,'Approval failed; inspect server logs.') from None
     except Busy:
-        raise HTTPException(409, 'Another reviewer is deciding this case right now. Refresh and try again.')
+        raise HTTPException(409, 'Another reviewer is deciding this case right now. Refresh and try again.') from None
     result = view(req.thread_id, staff=True)
     if result['status']=='completed': message(req.thread_id,'assistant',result['answer'])
     return result
@@ -269,7 +269,7 @@ def admin_create_user(req: NewUser, user=Depends(require_role('admin'))):
     try:
         create_user(req.email.lower(), hash_password(req.password), req.role, req.customer if req.role=='customer' else None)
     except ValueError:
-        raise HTTPException(409, 'User already exists')
+        raise HTTPException(409, 'User already exists') from None
     audit.record('admin.user_created', 'ok', user['email'], user['role'], req.email.lower(), {'role': req.role})
     return {'email': req.email.lower(), 'role': req.role}
 
