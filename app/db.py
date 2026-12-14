@@ -22,6 +22,9 @@ def init():
         c.execute('CREATE TABLE IF NOT EXISTS refund_requests(id UUID PRIMARY KEY,thread_id TEXT NOT NULL,order_id TEXT NOT NULL,decision TEXT NOT NULL,amount NUMERIC(12,2) NOT NULL,created_at TIMESTAMPTZ DEFAULT now(),decided_at TIMESTAMPTZ)')
         c.execute('CREATE TABLE IF NOT EXISTS memory_facts(thread_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, updated_at TIMESTAMPTZ DEFAULT now(), PRIMARY KEY(thread_id,key))')
         c.execute('CREATE TABLE IF NOT EXISTS knowledge_documents(id TEXT PRIMARY KEY,title TEXT,body TEXT,created_at TIMESTAMPTZ DEFAULT now())')
+        c.execute("CREATE TABLE IF NOT EXISTS users(email TEXT PRIMARY KEY,password_hash TEXT NOT NULL,role TEXT NOT NULL CHECK (role IN ('customer','reviewer','admin')),customer TEXT,active BOOLEAN NOT NULL DEFAULT TRUE,created_at TIMESTAMPTZ DEFAULT now())")
+        c.execute('CREATE TABLE IF NOT EXISTS threads(thread_id TEXT PRIMARY KEY,owner_email TEXT NOT NULL REFERENCES users(email),created_at TIMESTAMPTZ DEFAULT now())')
+        c.execute('ALTER TABLE refund_requests ADD COLUMN IF NOT EXISTS decided_by TEXT')
         for o in json.loads((DATA/'orders.json').read_text()):
             c.execute('INSERT INTO orders(id,customer,status,amount,delivered,refunded) VALUES(%s,%s,%s,%s,%s,%s) ON CONFLICT (id) DO NOTHING',(o['id'],o['customer'],o['status'],o['amount'],o['delivered'],o['refunded']))
         for d in json.loads((DATA/'policies.json').read_text()):
@@ -75,7 +78,7 @@ def record_refund_request(thread_id, order_id, amount):
         return str(rid)
 
 
-def decide_refund_request(request_id, approved):
+def decide_refund_request(request_id, approved, decided_by=None):
     # Lock the request row and order row in one transaction. No duplicate approval.
     with connect() as c:
         req=c.execute('SELECT * FROM refund_requests WHERE id=%s FOR UPDATE',(request_id,)).fetchone()
@@ -89,5 +92,53 @@ def decide_refund_request(request_id, approved):
             c.execute("UPDATE orders SET refunded=TRUE,status='Refund approved' WHERE id=%s",(req['order_id'],))
             outcome='approved'
         else: outcome='rejected'
-        c.execute('UPDATE refund_requests SET decision=%s,decided_at=now() WHERE id=%s',(outcome,request_id))
+        c.execute('UPDATE refund_requests SET decision=%s,decided_at=now(),decided_by=%s WHERE id=%s',(outcome,decided_by,request_id))
         return outcome
+
+
+
+def get_user(email):
+    with connect() as c:
+        return c.execute('SELECT * FROM users WHERE email=%s',(email,)).fetchone()
+
+
+def create_user(email, password_hash, role, customer=None, exist_ok=False):
+    with connect() as c:
+        row=c.execute('INSERT INTO users(email,password_hash,role,customer) VALUES(%s,%s,%s,%s) ON CONFLICT (email) DO NOTHING RETURNING email',
+                      (email,password_hash,role,customer)).fetchone()
+    if not row and not exist_ok: raise ValueError('User already exists')
+    return bool(row)
+
+
+def update_user(email, role=None, active=None):
+    with connect() as c:
+        row=c.execute('UPDATE users SET role=COALESCE(%s,role),active=COALESCE(%s,active) WHERE email=%s RETURNING email,role,customer,active',
+                      (role,active,email)).fetchone()
+    return row
+
+
+def list_users():
+    with connect() as c:
+        return c.execute('SELECT email,role,customer,active,created_at FROM users ORDER BY role,email').fetchall()
+
+
+def thread_owner(thread_id):
+    with connect() as c:
+        row=c.execute('SELECT owner_email FROM threads WHERE thread_id=%s',(thread_id,)).fetchone()
+    return row['owner_email'] if row else None
+
+
+def claim_thread(thread_id, email):
+    """Record the owner of a new thread. Returns the owner (existing or new)."""
+    with connect() as c:
+        c.execute('INSERT INTO threads(thread_id,owner_email) VALUES(%s,%s) ON CONFLICT (thread_id) DO NOTHING',(thread_id,email))
+        return c.execute('SELECT owner_email FROM threads WHERE thread_id=%s',(thread_id,)).fetchone()['owner_email']
+
+
+def pending_refund_requests():
+    with connect() as c:
+        rows=c.execute("""SELECT r.id,r.thread_id,r.order_id,r.amount,r.created_at,t.owner_email,o.customer,o.status
+                          FROM refund_requests r LEFT JOIN threads t ON t.thread_id=r.thread_id
+                          LEFT JOIN orders o ON o.id=r.order_id
+                          WHERE r.decision='pending' ORDER BY r.created_at""").fetchall()
+    return [dict(r,id=str(r['id']),amount=float(r['amount']),created_at=r['created_at'].isoformat()) for r in rows]

@@ -12,3 +12,4 @@ httpx>=0.27,<1
 psycopg[binary,pool]>=3.2,<4
 langgraph-checkpoint-postgres>=2,<4
 glassflow-rius>=1,<2
+pyjwt>=2.8,<3

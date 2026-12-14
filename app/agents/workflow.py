@@ -26,6 +26,8 @@ class State(TypedDict, total=False):
     answer: str
     memories: list[str]
     known_facts: dict[str, str]
+    # Set for signed-in customers: they may only see and refund their own orders.
+    customer: str | None
 
 
 
@@ -64,6 +66,10 @@ def supervisor(s):
 @rius.observe
 def order_agent(s):
     order = get_order(s['order_id']) if s.get('order_id') else None
+    if order and s.get('customer') and order['customer'] != s['customer']:
+        # Answer exactly as for an unknown order so other customers' order IDs cannot be probed.
+        event(s['thread_id'], 'order_access_denied', {'order_id': s.get('order_id')})
+        order = None
     event(s['thread_id'], 'order_agent', {'found': bool(order), 'order_id': s.get('order_id')})
     return {'order': order}
 
@@ -91,8 +97,9 @@ def approval_agent(s):
     decision = interrupt({'type': 'refund_approval', 'request_id': request_id, 'order_id': s['order_id'],
         'amount': order['amount'], 'reason': 'A human reviewer must approve this refund request.'})
     approved = isinstance(decision, dict) and decision.get('approved') is True
-    outcome = decide_refund_request(request_id, approved)
-    event(s['thread_id'], 'approval_decision', {'decision': outcome, 'order_id': s['order_id']})
+    reviewer = decision.get('reviewer') if isinstance(decision, dict) else None
+    outcome = decide_refund_request(request_id, approved, reviewer)
+    event(s['thread_id'], 'approval_decision', {'decision': outcome, 'order_id': s['order_id'], 'reviewer': reviewer})
     return {'decision': outcome}
 
 @rius.observe

@@ -19,6 +19,15 @@ class Settings(BaseSettings):
     # LOCAL_MODE=true runs without AWS Bedrock or Pinecone: a deterministic mock LLM,
     # an in-memory keyword index and no NeMo rails. PostgreSQL is still required.
     local_mode: bool = False
+    # Sign-in. JWT_SECRET is required outside local mode.
+    jwt_secret: str = ''
+    jwt_ttl_minutes: int = 60
+    # Demo accounts (see README). Seeded by default only in local mode.
+    seed_demo_users: bool | None = None
+    demo_password: str = 'demo-pass-123'
+    # Optional first admin account, created at startup if it does not exist.
+    bootstrap_admin_email: str = ''
+    bootstrap_admin_password: str = ''
     model_config = SettingsConfigDict(env_file='.env', extra='ignore')
 
     
