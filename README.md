@@ -37,6 +37,7 @@ The project provides a browser-based support console and a FastAPI backend. It i
 - [Memory and RAG](#memory-and-rag)
 - [Guardrails and Safety](#guardrails-and-safety)
 - [Human-in-the-Loop Refund Flow](#human-in-the-loop-refund-flow)
+- [Audit Log](#audit-log)
 - [Observability](#observability)
 - [Testing and Verification](#testing-and-verification)
 - [Deployment Considerations](#deployment-considerations)
@@ -55,7 +56,8 @@ The project provides a browser-based support console and a FastAPI backend. It i
 - **Order lookup** from PostgreSQL
 - **Policy retrieval** using Amazon Titan embeddings and Pinecone
 - **Conversational memory** with thread-specific facts and semantic search
-- **Human-in-the-loop approval** for refund decisions
+- **Human-in-the-loop approval** for refund decisions, with a reason for every decision and two approvers above a set amount
+- **Tamper-evident audit log** of sign-ins, access refusals, refund decisions and user changes
 - **Durable workflow checkpoints** through PostgreSQL
 - **NeMo and deterministic input guardrails**
 - **Agent execution event tracing**
@@ -180,6 +182,8 @@ Enterprise-Multi-Agent-Customer-Support-System/
 │   │   └── style.css            # Support console styles
 │   ├── templates/
 │   │   └── index.html           # Main web interface
+│   ├── audit.py                 # Hash-chained, append-only audit log
+│   ├── auth.py                  # Sign-in, tokens and roles
 │   ├── config.py                # Environment-backed settings
 │   ├── db.py                    # PostgreSQL schema and operations
 │   └── main.py                  # FastAPI application and API routes
@@ -310,6 +314,7 @@ ENABLE_NEMO=true
 | `RIUS_SERVICE_NAME` | No | `enterprise-multi-agent` | Rius service name |
 | `RIUS_CAPTURE_CONTENT` | No | `false` | Whether Rius captures request content |
 | `ENABLE_NEMO` | No | `true` | Enables NeMo input guardrail classification |
+| `REFUND_DUAL_APPROVAL_LIMIT` | No | `250` | Refunds above this amount need two different reviewers |
 
 The application exits if `DATABASE_URL` is missing. Pinecone and Bedrock must also be available because policy seeding occurs during startup.
 
@@ -384,7 +389,7 @@ If startup validation fails, the server raises an error instead of silently cont
 2. Enter an order ID such as `ORD-1002`.
 3. Ask a status, policy, memory, or refund question.
 4. Select **Start new case** to reset the browser thread.
-5. When a refund requires review, use **Approve refund** or **Reject**.
+5. When a refund requires review, sign in as a reviewer or admin, type a reason in the review queue and press **Approve** or **Reject**. Admins also see the latest audit entries and a **Verify chain** button.
 
 Example flow:
 
@@ -397,7 +402,7 @@ System:
   Policy Agent retrieves lost-in-transit/refund policy
   Approval Agent pauses for human review
 
-Reviewer: Approves or rejects
+Reviewer: Approves or rejects, with a reason
 
 System:
   Persisted decision is returned
@@ -422,7 +427,9 @@ Rules the API enforces:
 
 - **Case ownership:** each conversation belongs to the user who started it. Customers get `404` for anyone else's case.
 - **Separation of duties:** nobody can approve or reject a refund on a case they opened, admins included. Another reviewer must decide it.
-- **Decision record:** each refund decision stores who made it. Staff can see it; customers cannot.
+- **Decision record:** each refund decision stores who made it and why. Staff can see it; customers cannot.
+- **Safe refund approvals:** see [Human-in-the-Loop Refund Flow](#human-in-the-loop-refund-flow).
+- **Audit:** sign-ins, refusals, refund decisions and user changes go to the [audit log](#audit-log), which only admins can read.
 - **Sessions:** passwords are hashed with scrypt. Tokens are HS256 JWTs that expire after `JWT_TTL_MINUTES` (default 60). A disabled account stops working at once, even with a valid token.
 
 Accounts:
@@ -455,11 +462,13 @@ curl -H "Authorization: Bearer $TOKEN" http://localhost:8000/api/orders
 | `POST` | `/api/auth/login` | `{"email":"...","password":"..."}` | Returns a bearer token and the user |
 | `GET` | `/api/auth/me` | | The signed-in user |
 | `POST` | `/api/chat` | `{"question":"...","thread_id":"optional"}` | Starts or continues a support conversation (any role) |
-| `POST` | `/api/approve` | `{"thread_id":"...","approved":true}` | Resolves a pending refund (reviewer or admin, not on their own case) |
-| `GET` | `/api/review/pending` | | Refunds waiting for a decision (reviewer or admin) |
+| `POST` | `/api/approve` | `{"thread_id":"...","approved":true,"reason":"..."}` | Approves or rejects a pending refund (reviewer or admin, not on their own case). `reason` is required, 3 to 500 characters |
+| `GET` | `/api/review/pending` | | Refunds waiting for a decision, with approvals so far (reviewer or admin) |
 | `GET` | `/api/admin/users` | | List users (admin) |
 | `POST` | `/api/admin/users` | `{"email","password","role","customer"}` | Create a user (admin) |
 | `PATCH` | `/api/admin/users/{email}` | `{"role":"...","active":false}` | Change a role or disable an account (admin) |
+| `GET` | `/api/admin/audit` | | Audit entries, newest first. Filters: `action`, `actor`, `target`, `limit` (up to 500), `before` (a `seq`, to page back) (admin) |
+| `GET` | `/api/admin/audit/verify` | | Recomputes the audit hash chain and returns `ok`, `checked`, `first_bad_seq` and `head` (admin) |
 
 Example:
 
@@ -491,6 +500,8 @@ Approval-required response:
     "request_id": "refund-request-id",
     "order_id": "ORD-1010",
     "amount": 210.0,
+    "approvals_needed": 1,
+    "approvals": 0,
     "reason": "A human reviewer must approve this refund request."
   }
 }
@@ -521,7 +532,10 @@ PostgreSQL tables created by `app/db.py`:
 | `orders` | Synthetic order records and refund state |
 | `messages` | Thread conversation history |
 | `events` | Supervisor, agent, approval, and error events |
-| `refund_requests` | Pending and completed refund decisions |
+| `refund_requests` | Pending and completed refund decisions, who decided and why |
+| `refund_approvals` | One row per person who approved a request |
+| `users`, `threads` | Accounts and roles, and who owns each case |
+| `audit_log` | Append-only, hash-chained security record |
 | `memory_facts` | Explicitly extracted per-thread facts |
 | `knowledge_documents` | Policy source documents |
 
@@ -603,6 +617,39 @@ Refund decisions follow these rules:
 
 Approval and rejection rows are transactionally recorded. Duplicate pending refund requests for the same thread and order are reused.
 
+Safeguards on every decision:
+
+| Rule | How it is enforced |
+|---|---|
+| A reason for every decision | `/api/approve` returns `422` without a `reason` of 3 to 500 characters. It is stored on the request and in the audit log. |
+| Two people for large refunds | Above `REFUND_DUAL_APPROVAL_LIMIT` (default 250) the first approval is recorded and the case stays pending. A second, different reviewer or admin must approve. The same person approving twice gets `409`. One rejection from anyone ends the request. The database layer refuses an approval that is short of the rule, even if the API check were bypassed. |
+| Separation of duties | Nobody decides a refund on a case they opened (`403`), admins included. |
+| One decision at a time | A per-case lock in PostgreSQL makes a second reviewer pressing at the same moment get `409` instead of resuming the same request twice. The request and order rows are also locked while the decision is written. |
+| Decision and record together | The order update, the decision and its audit entry are written in one transaction, so none can exist without the others. |
+
+With the sample data and the default limit, `ORD-1006` (399) needs two approvals and `ORD-1002` (129) needs one.
+
+---
+
+## Audit Log
+
+`app/audit.py` keeps a security record separate from the per-case agent trace in `events`. Each entry holds when, who (`actor`, `actor_role`), what (`action`), on which record (`target`), the `outcome` and a small `detail` object. Passwords and tokens are never written.
+
+| Action | Recorded when |
+|---|---|
+| `auth.login` | A sign-in succeeds or fails |
+| `access.denied` | Someone calls an endpoint their role does not allow |
+| `case.opened`, `case.access_denied` | A case is started, or a customer asks for someone else's case |
+| `order.access_denied` | A customer asks about an order that is not theirs |
+| `refund.requested`, `refund.approval_recorded`, `refund.decided`, `refund.blocked` | Each step of a refund, including refused attempts such as deciding your own case |
+| `admin.user_created`, `admin.user_updated` | Account changes, including refused self-lockouts |
+
+How it resists tampering:
+
+- **Append-only:** database triggers reject `UPDATE`, `DELETE` and `TRUNCATE` on `audit_log`.
+- **Hash chain:** each entry stores the SHA-256 of its own content plus the previous entry's hash. `GET /api/admin/audit/verify` recomputes the chain and names the first entry that no longer matches, so an edit or a deletion in the middle is found even by someone able to switch the triggers off.
+- **Limits:** a database owner could still drop the newest entries or rebuild the whole chain. Keep the `head` hash from `verify` somewhere else (a ticket, a log store, S3 with Object Lock), and run the app with a database role that does not own the table. Shipping entries to a write-once store is planned with the AWS infrastructure step.
+
 ---
 
 ## Observability
@@ -644,6 +691,8 @@ pytest
 | `test_smoke.py` | Startup and one question per agent | Yes |
 | `test_refund_flows.py` | Approve, reject, already refunded, delivered orders, unknown orders, pending-approval lock, event trail | Yes |
 | `test_auth.py` | Sign-in, expired and forged tokens, customer isolation, who may approve, admin user management | Yes |
+| `test_safe_refunds.py` | Required reasons, the two-person rule, one rejection stops a refund, concurrent decisions, the database-level guard | Yes |
+| `test_audit.py` | What is recorded, admin-only access, append-only triggers, tamper detection by the hash chain | Yes |
 | `test_evals.py` | The full eval set below, which must pass 100% in local mode | Yes |
 
 Without PostgreSQL the database tests are skipped and the rest still run.
@@ -708,6 +757,8 @@ For reliable verification, test:
 - Each refund state
 - Duplicate pending refund requests
 - Rejecting and approving the same request
+- Two approvals for a refund above the limit, and a reason on every decision
+- `GET /api/admin/audit/verify` returning `ok: true`
 - Memory isolation between two thread IDs
 - Prompt-injection and secret-disclosure inputs
 - Pinecone index recreation
@@ -728,7 +779,8 @@ Before production deployment:
 - Use a real payment and refund provider
 - Replace synthetic order data with an order-management integration
 - Add tenant isolation if several businesses share one deployment
-- Add retention policies for messages, events, facts, and audit logs
+- Add retention policies for messages, events and facts, and an archive for audit logs
+- Run the app with a database role that cannot alter or own `audit_log`, and store the audit head hash outside the database
 - Pin or validate model versions
 - Run automated integration tests in CI
 - Configure structured application logging and alerting
@@ -766,7 +818,7 @@ Set `ENABLE_NEMO=false` only for diagnostic or development use. The application 
 
 ### Chat remains in approval state
 
-Do not send a second chat message until `/api/approve` is called for the existing thread.
+Do not send a second chat message until `/api/approve` is called for the existing thread. A refund above `REFUND_DUAL_APPROVAL_LIMIT` stays pending after the first approval until a second reviewer approves or anyone rejects it.
 
 ---
 
@@ -774,8 +826,6 @@ Do not send a second chat message until `/api/approve` is called for the existin
 
 Potential production extensions include:
 
-- Automated test suite
-- Authentication and role-based access control
 - Live payment-provider integration
 - Live order and CRM integrations
 - Ticket creation and agent handoff
@@ -785,7 +835,6 @@ Potential production extensions include:
 - Redis or managed cache
 - Kubernetes or managed container deployment
 - Per-tenant memory partitions
-- Fine-grained audit trails
 
 ---
 
