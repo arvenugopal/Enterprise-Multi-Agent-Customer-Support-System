@@ -6,6 +6,8 @@ An enterprise-style customer support application that combines specialized AI ag
 
 The project provides a browser-based support console and a FastAPI backend. It is designed as a complete teaching and prototype system, with synthetic orders and policies, but it can be extended to production integrations.
 
+> Extended from [Enterprise Multi-Agent Customer Support System](https://github.com/entbappy/Enterprise-Multi-Agent-Customer-Support-System) by Bappy Ahmed (MIT License). This fork adds a local mode that runs without cloud keys, Docker Compose PostgreSQL and an automated test suite, with more additions in progress.
+
 [![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.115+-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
 [![LangGraph](https://img.shields.io/badge/LangGraph-Multi--Agent-1C3C3C)](https://langchain-ai.github.io/langgraph/)
@@ -26,6 +28,7 @@ The project provides a browser-based support console and a FastAPI backend. It i
 - [Prerequisites](#prerequisites)
 - [Installation](#installation)
 - [Configuration](#configuration)
+- [Running Locally](#running-locally)
 - [Running the Application](#running-the-application)
 - [Using the Support Console](#using-the-support-console)
 - [API Reference](#api-reference)
@@ -313,6 +316,39 @@ The Pinecone index is serverless and is created automatically if it does not exi
 
 ---
 
+## Running Locally
+
+You can run the whole system on a laptop without AWS or Pinecone keys. Local mode keeps the real LangGraph agents, PostgreSQL state, checkpoints and the human refund approval, and swaps the cloud services for local stand-ins.
+
+```bash
+# 1. Start PostgreSQL
+docker compose up -d db
+
+# 2. Install dependencies
+python -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt -r requirements-dev.txt
+
+# 3. Configure (LOCAL_MODE=true is already set in the example)
+cp .env.example .env
+
+# 4. Run the tests, then the app
+pytest
+uvicorn app.main:app --reload --port 8000
+```
+
+Open http://localhost:8000 and try "What is the status of order ORD-1002?" or "I want a refund for order ORD-1006".
+
+| Part | Local mode (`LOCAL_MODE=true`) | Cloud mode (`LOCAL_MODE=false`) |
+|---|---|---|
+| Chat answers | Deterministic replies built from the retrieved context, labelled `[local mode]` | AWS Bedrock chat model |
+| Policy search and customer memory | In-memory keyword index (resets on restart) | Pinecone with Bedrock Titan embeddings |
+| Input guardrails | Regex rules only | Regex rules plus NeMo Guardrails on Bedrock |
+| Orders, refunds, history, checkpoints | PostgreSQL | PostgreSQL |
+
+Set `LOCAL_MODE=false` and fill in the AWS and Pinecone values in `.env` to use the real services.
+
+---
+
 ## Running the Application
 
 Start the FastAPI server:
@@ -553,7 +589,14 @@ When `RIUS_API_KEY` is configured, the application initializes GlassFlow Rius at
 
 ## Testing and Verification
 
-There is currently no full automated test suite. Use the following manual and smoke-test checks.
+Automated smoke tests live in `tests/` and run in local mode against the Docker Compose PostgreSQL:
+
+```bash
+docker compose up -d db
+pytest
+```
+
+They check that the app starts, that order, policy, refund and memory questions reach the right agents, that refunds stop for human approval and that prompt injection is blocked. The checks below cover the real cloud services.
 
 ### Run the Bedrock chat smoke test
 
