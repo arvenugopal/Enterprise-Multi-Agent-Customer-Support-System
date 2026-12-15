@@ -89,3 +89,12 @@ def test_command_exports_to_a_folder(ready, tmp_path, monkeypatch, capsys):
     assert audit_export.main() == 0
     out = json.loads(capsys.readouterr().out)
     assert out['entries'] > 0 and out['head_hash'] == audit.verify()['head']
+
+
+def test_command_sends_a_heartbeat_metric_when_it_succeeds(ready, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(audit_export.settings, 'audit_export_bucket', '')
+    monkeypatch.setattr(audit_export.settings, 'audit_export_dir', str(tmp_path))
+    monkeypatch.setattr(audit_export.telemetry.settings, 'metrics_emf', True)
+    assert audit_export.main() == 0
+    lines = [json.loads(x) for x in capsys.readouterr().out.splitlines()]
+    assert any(x.get('AuditExportSucceeded') == 1 for x in lines)

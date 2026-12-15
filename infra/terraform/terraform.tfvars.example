@@ -16,3 +16,7 @@ desired_count = 0
 audit_lock_mode      = "GOVERNANCE"
 audit_retention_days = 365
 bootstrap_admin_email = "you@example.com"
+
+alarm_email                   = "you@example.com"
+alarm_model_cost_usd_per_hour = 5
+monthly_budget_usd            = 300

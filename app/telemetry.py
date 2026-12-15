@@ -144,7 +144,7 @@ def _emit(dimensions, metrics, values):
         return
     doc = {'_aws': {'Timestamp': int(time.time() * 1000), 'CloudWatchMetrics': [{
         'Namespace': settings.metrics_namespace,
-        'Dimensions': [list(dimensions), []],
+        'Dimensions': [list(dimensions), []] if dimensions else [[]],
         'Metrics': [{'Name': n, 'Unit': u} for n, u in metrics]}]}}
     doc.update(dimensions)
     doc.update(values)

@@ -41,3 +41,12 @@ output "bootstrap_admin_secret_arn" {
 output "db_endpoint" {
   value = aws_db_instance.main.address
 }
+
+output "dashboard_url" {
+  value = "https://${var.aws_region}.console.aws.amazon.com/cloudwatch/home?region=${var.aws_region}#dashboards/dashboard/${aws_cloudwatch_dashboard.main.dashboard_name}"
+}
+
+output "alerts_topic_arn" {
+  description = "Subscribe more people or a chat tool to this topic."
+  value       = aws_sns_topic.alerts.arn
+}

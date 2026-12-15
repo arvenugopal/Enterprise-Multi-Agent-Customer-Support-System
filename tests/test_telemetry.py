@@ -108,7 +108,8 @@ def test_metrics_are_printed_in_embedded_metric_format(client, monkeypatch, caps
     assert meta['Namespace'] == 'SupportAgents' and meta['Dimensions'] == [['Model'], []]
     assert model['Model'] == 'amazon.nova-lite-v1:0' and model['InputTokens'] == 2000
     assert model['ModelCostUSD'] == pytest.approx(0.00012 + 0.00024)
-    assert any(x.get('GuardrailBlocks') == 1 for x in lines)
+    blocks = next(x for x in lines if 'GuardrailBlocks' in x)
+    assert blocks['GuardrailBlocks'] == 1 and blocks['_aws']['CloudWatchMetrics'][0]['Dimensions'] == [[]]
 
 
 def test_no_metrics_are_printed_unless_switched_on(client, capsys):

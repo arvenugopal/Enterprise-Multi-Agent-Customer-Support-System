@@ -21,7 +21,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-from app import audit
+from app import audit, telemetry
 from app.config import settings
 from app.db import connect
 
@@ -153,6 +153,7 @@ def main():
         manifests = export_all(writer)
     except ChainBroken as e:
         print(f'Audit chain broken, nothing exported: {e}', file=sys.stderr)
+        telemetry.count('AuditExportFailed')
         return 1
     except Busy:
         print('Another export to this target is running.', file=sys.stderr)
@@ -160,6 +161,8 @@ def main():
     total = sum(m['entries'] for m in manifests)
     head = manifests[-1]['head_hash'] if manifests else 'unchanged'
     print(json.dumps({'target': writer.target, 'files': len(manifests), 'entries': total, 'head_hash': head}))
+    # The scheduled job's heartbeat: CloudWatch alarms when this stops arriving.
+    telemetry.count('AuditExportSucceeded')
     return 0
 
 

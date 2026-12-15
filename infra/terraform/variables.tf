@@ -185,3 +185,45 @@ variable "bootstrap_admin_email" {
   type        = string
   default     = ""
 }
+
+# ---------------- Monitoring ----------------
+
+variable "alarm_email" {
+  description = "Email that gets alarm and budget alerts. AWS sends a confirmation mail first. Leave empty to add subscribers yourself."
+  type        = string
+  default     = ""
+}
+
+variable "alarm_5xx_per_5min" {
+  description = "Server errors in 5 minutes that raise the 5xx alarm."
+  type        = number
+  default     = 5
+}
+
+variable "alarm_p95_seconds" {
+  description = "p95 response time, in seconds, that raises the slow-responses alarm. Chat waits on the model, so this is higher than for a normal API."
+  type        = number
+  default     = 8
+}
+
+variable "alarm_model_cost_usd_per_hour" {
+  description = "Estimated Bedrock spend in one hour that raises the model-cost alarm."
+  type        = number
+  default     = 5
+}
+
+variable "audit_export_max_gap_hours" {
+  description = "Hours without a successful audit export before the alarm fires. Keep it above the export schedule."
+  type        = number
+  default     = 3
+  validation {
+    condition     = var.audit_export_max_gap_hours >= 2 && var.audit_export_max_gap_hours <= 24
+    error_message = "audit_export_max_gap_hours must be between 2 and 24."
+  }
+}
+
+variable "monthly_budget_usd" {
+  description = "Monthly AWS budget for the account, with alerts at 80% spent and 100% forecast. 0 means no budget."
+  type        = number
+  default     = 0
+}

@@ -127,6 +127,8 @@ locals {
     { name = "REFUND_DUAL_APPROVAL_LIMIT", value = tostring(var.refund_dual_approval_limit) },
     { name = "AUDIT_EXPORT_BUCKET", value = aws_s3_bucket.audit.id },
     { name = "AUDIT_EXPORT_PREFIX", value = "audit/" },
+    { name = "METRICS_EMF", value = "true" },
+    { name = "METRICS_NAMESPACE", value = local.metrics_namespace },
   ]
 
   app_secrets = [
