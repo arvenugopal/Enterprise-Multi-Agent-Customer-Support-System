@@ -46,6 +46,14 @@ class Settings(BaseSettings):
     audit_export_bucket: str = ''
     audit_export_prefix: str = 'audit/'
     audit_export_dir: str = ''
+    # Traces and model cost (app/telemetry.py)
+    tracing_enabled: bool = True
+    trace_retention_days: int = 30
+    # USD per 1,000 tokens, JSON: {"model-id": {"input": 0.0, "output": 0.0}}. Adds to or replaces the defaults.
+    model_prices_json: str = ''
+    # Print CloudWatch Embedded Metric Format lines (on in the AWS task definition).
+    metrics_emf: bool = False
+    metrics_namespace: str = 'SupportAgents'
     model_config = SettingsConfigDict(env_file='.env', extra='ignore')
 
     @model_validator(mode='after')

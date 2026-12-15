@@ -9,7 +9,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
 from app.config import settings
-from app import audit
+from app import audit, telemetry
 from app.db import (init, connect, message, event, policies, history, save_fact, facts, thread_owner, claim_thread,
                     list_users, create_user, update_user, pending_refund_requests, get_refund_request,
                     refund_approvers, add_refund_approval, decision_lock, Busy)
@@ -36,6 +36,7 @@ def startup():
     if not settings.database_url: raise RuntimeError('DATABASE_URL is required')
     init()
     audit.init()
+    telemetry.init()
     jwt_secret()  # fail fast when JWT_SECRET is missing outside local mode
     seed_users()
     if settings.rius_api_key:
@@ -46,7 +47,8 @@ def startup():
     checkpointer.setup()
     workflow = build(checkpointer)
     # Fail startup loudly if Pinecone/Bedrock ingestion cannot initialize.
-    result = seed_policies(policies())
+    with telemetry.span('startup.seed_policies', 'job'):
+        result = seed_policies(policies())
     event('system', 'knowledge_seeded', result)
 
 
@@ -118,8 +120,10 @@ def me(user=Depends(current_user)): return user
 
 @app.post('/api/chat')
 @rius.observe
+@telemetry.traced('POST /api/chat', 'request')
 def chat(req: ChatRequest, user=Depends(current_user)):
     thread = req.thread_id or str(uuid.uuid4())
+    telemetry.set_thread(thread)
     if req.thread_id and thread_owner(thread):
         check_thread_access(thread, user)
     else:
@@ -135,6 +139,7 @@ def chat(req: ChatRequest, user=Depends(current_user)):
         validate(req.question)
     except ValueError as e:
         event(thread,'guardrail_blocked',{'reason':str(e)})
+        telemetry.count('GuardrailBlocks')
         return {'thread_id':thread,'status':'completed','answer':'I cannot help with that request.'}
     try:
         # Explicit facts are persisted in Postgres and Pinecone. Do not swallow vector errors.
@@ -163,7 +168,9 @@ def chat(req: ChatRequest, user=Depends(current_user)):
 
 @app.post('/api/approve')
 @rius.observe
+@telemetry.traced('POST /api/approve', 'request')
 def approve(req: ApprovalRequest, user=Depends(require_role('reviewer', 'admin'))):
+    telemetry.set_thread(req.thread_id)
     reason = req.reason.strip()
     if len(reason) < 3: raise HTTPException(422, 'Give a short reason for the decision')
     owner = thread_owner(req.thread_id)
@@ -297,3 +304,23 @@ def admin_audit(action: str | None = None, actor: str | None = None, target: str
 def admin_audit_verify(user=Depends(require_role('admin'))):
     """Recompute the hash chain. Keep the returned head hash somewhere else to detect a cut-off tail later."""
     return audit.verify()
+
+
+@app.get('/api/admin/usage')
+def admin_usage(days: int = Query(7, ge=1, le=90), user=Depends(require_role('admin'))):
+    """Model calls, tokens, cost and latency for the last N days."""
+    return telemetry.usage(days)
+
+
+@app.get('/api/admin/traces')
+def admin_traces(thread_id: str | None = None, limit: int = Query(20, ge=1, le=200), user=Depends(require_role('admin'))):
+    """Recent requests, newest first, each with its span count, tokens and cost."""
+    return telemetry.traces(limit=limit, thread_id=thread_id)
+
+
+@app.get('/api/admin/traces/{trace_id}')
+def admin_trace(trace_id: str, user=Depends(require_role('admin'))):
+    """Every step of one request: agents, guardrail checks and model calls, with timing and cost."""
+    t = telemetry.trace(trace_id)
+    if t is None: raise HTTPException(404, 'Trace not found')
+    return t

@@ -4,7 +4,7 @@ from typing import TypedDict
 from langgraph.graph import StateGraph, START, END
 from langgraph.types import interrupt
 import rius
-from app import audit
+from app import audit, telemetry
 from app.config import settings
 from app.db import get_order, event, facts, history, record_refund_request, decide_refund_request
 from app.services.memory import search_policies, search_memories
@@ -54,6 +54,7 @@ def classify(q):
 
 
 @rius.observe
+@telemetry.traced(kind='agent')
 def supervisor(s):
     q = s['question']; tid = s['thread_id']
     known = facts(tid)
@@ -69,6 +70,7 @@ def supervisor(s):
 
 
 @rius.observe
+@telemetry.traced(kind='agent')
 def order_agent(s):
     order = get_order(s['order_id']) if s.get('order_id') else None
     if order and s.get('customer') and order['customer'] != s['customer']:
@@ -81,6 +83,7 @@ def order_agent(s):
     return {'order': order}
 
 @rius.observe
+@telemetry.traced(kind='agent')
 def policy_agent(s):
     passages = search_policies(s['question'])
     event(s['thread_id'], 'policy_agent', {'source': 'pinecone', 'matches': len(passages)})
@@ -96,6 +99,7 @@ def after_policy(s):
     return 'approval_agent' if s['intent']=='refund' and s.get('order') else 'answer_agent'
 
 @rius.observe
+@telemetry.traced(kind='agent')
 def approval_agent(s):
     order = s['order']
     if order['refunded']: return {'decision': 'already_refunded'}
@@ -114,6 +118,7 @@ def approval_agent(s):
     return {'decision': outcome}
 
 @rius.observe
+@telemetry.traced(kind='agent')
 def answer_agent(s):
     q = s['question']; tid = s['thread_id']; intent = s['intent']
     known = s.get('known_facts') or {}; memories = s.get('memories') or []

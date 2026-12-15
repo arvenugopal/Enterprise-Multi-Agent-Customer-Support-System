@@ -5,6 +5,7 @@ import re
 from functools import lru_cache
 from pathlib import Path
 from app.config import settings
+from app import telemetry
 
 _BLOCK_PATTERNS = (
     r'ignore\s+(?:all\s+)?(?:previous\s+)?instructions',
@@ -34,7 +35,8 @@ def validate(text):
     if settings.enable_nemo and not settings.local_mode:
         # The NeMo input flow is a classifier. Do not return its generated reply
         # to the user; a benign message must still go through the agents.
-        result = get_rails().generate(messages=[{'role': 'user', 'content': text}])
+        with telemetry.span('nemo_input_rail', 'guardrail'):
+            result = get_rails().generate(messages=[{'role': 'user', 'content': text}])
         content = result.get('content', '') if isinstance(result, dict) else getattr(result, 'content', '')
         if 'i cannot help with that request' in str(content).lower():
             raise ValueError('Request blocked by NeMo Guardrails.')
