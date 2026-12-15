@@ -270,39 +270,38 @@ def usage(days=7, conn=None):
     own = conn is None
     c = connect() if own else conn
     try:
-        since = 'started_at >= now() - make_interval(days => %(days)s)'
         p = {'days': int(days)}
         totals = c.execute(
-            f"SELECT count(*) FILTER (WHERE kind IN ('llm','embedding')) AS model_calls,"
-            f" coalesce(sum(input_tokens),0) AS input_tokens, coalesce(sum(output_tokens),0) AS output_tokens,"
-            f" coalesce(sum(cost_usd),0) AS cost_usd, bool_or(estimated) AS estimated,"
-            f" count(*) FILTER (WHERE kind='request') AS requests,"
-            f" count(*) FILTER (WHERE kind='request' AND status='error') AS request_errors,"
-            f" count(*) FILTER (WHERE kind IN ('llm','embedding') AND status='error') AS model_errors,"
-            f" count(DISTINCT thread_id) FILTER (WHERE kind='request' AND thread_id IS NOT NULL) AS cases"
-            f" FROM trace_spans WHERE {since}", p).fetchone()
+            "SELECT count(*) FILTER (WHERE kind IN ('llm','embedding')) AS model_calls,"
+            " coalesce(sum(input_tokens),0) AS input_tokens, coalesce(sum(output_tokens),0) AS output_tokens,"
+            " coalesce(sum(cost_usd),0) AS cost_usd, bool_or(estimated) AS estimated,"
+            " count(*) FILTER (WHERE kind='request') AS requests,"
+            " count(*) FILTER (WHERE kind='request' AND status='error') AS request_errors,"
+            " count(*) FILTER (WHERE kind IN ('llm','embedding') AND status='error') AS model_errors,"
+            " count(DISTINCT thread_id) FILTER (WHERE kind='request' AND thread_id IS NOT NULL) AS cases"
+            " FROM trace_spans WHERE started_at >= now() - make_interval(days => %(days)s)", p).fetchone()
         latency = c.execute(
-            f"SELECT kind, count(*) AS n, percentile_cont(0.5) WITHIN GROUP (ORDER BY duration_ms) AS p50,"
-            f" percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms) AS p95"
-            f" FROM trace_spans WHERE {since} AND status <> 'paused' GROUP BY kind ORDER BY kind", p).fetchall()
+            "SELECT kind, count(*) AS n, percentile_cont(0.5) WITHIN GROUP (ORDER BY duration_ms) AS p50,"
+            " percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms) AS p95"
+            " FROM trace_spans WHERE started_at >= now() - make_interval(days => %(days)s) AND status <> 'paused' GROUP BY kind ORDER BY kind", p).fetchall()
         by_model = c.execute(
-            f"SELECT model, kind, count(*) AS calls, coalesce(sum(input_tokens),0) AS input_tokens,"
-            f" coalesce(sum(output_tokens),0) AS output_tokens, coalesce(sum(cost_usd),0) AS cost_usd,"
-            f" percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms) AS p95_ms"
-            f" FROM trace_spans WHERE {since} AND kind IN ('llm','embedding') GROUP BY model, kind ORDER BY cost_usd DESC", p).fetchall()
+            "SELECT model, kind, count(*) AS calls, coalesce(sum(input_tokens),0) AS input_tokens,"
+            " coalesce(sum(output_tokens),0) AS output_tokens, coalesce(sum(cost_usd),0) AS cost_usd,"
+            " percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms) AS p95_ms"
+            " FROM trace_spans WHERE started_at >= now() - make_interval(days => %(days)s) AND kind IN ('llm','embedding') GROUP BY model, kind ORDER BY cost_usd DESC", p).fetchall()
         by_agent = c.execute(
-            f"SELECT coalesce(agent,'(outside agents)') AS agent, count(*) AS calls,"
-            f" coalesce(sum(input_tokens)+sum(output_tokens),0) AS tokens, coalesce(sum(cost_usd),0) AS cost_usd"
-            f" FROM trace_spans WHERE {since} AND kind IN ('llm','embedding') GROUP BY 1 ORDER BY cost_usd DESC", p).fetchall()
+            "SELECT coalesce(agent,'(outside agents)') AS agent, count(*) AS calls,"
+            " coalesce(sum(input_tokens)+sum(output_tokens),0) AS tokens, coalesce(sum(cost_usd),0) AS cost_usd"
+            " FROM trace_spans WHERE started_at >= now() - make_interval(days => %(days)s) AND kind IN ('llm','embedding') GROUP BY 1 ORDER BY cost_usd DESC", p).fetchall()
         by_day = c.execute(
-            f"SELECT (date_trunc('day', started_at AT TIME ZONE 'UTC'))::date AS day,"
-            f" count(*) FILTER (WHERE kind IN ('llm','embedding')) AS model_calls,"
-            f" coalesce(sum(cost_usd),0) AS cost_usd, count(*) FILTER (WHERE kind='request') AS requests"
-            f" FROM trace_spans WHERE {since} GROUP BY 1 ORDER BY 1", p).fetchall()
+            "SELECT (date_trunc('day', started_at AT TIME ZONE 'UTC'))::date AS day,"
+            " count(*) FILTER (WHERE kind IN ('llm','embedding')) AS model_calls,"
+            " coalesce(sum(cost_usd),0) AS cost_usd, count(*) FILTER (WHERE kind='request') AS requests"
+            " FROM trace_spans WHERE started_at >= now() - make_interval(days => %(days)s) GROUP BY 1 ORDER BY 1", p).fetchall()
         top_cases = c.execute(
-            f"SELECT thread_id, coalesce(sum(cost_usd),0) AS cost_usd, coalesce(sum(input_tokens)+sum(output_tokens),0) AS tokens,"
-            f" count(DISTINCT trace_id) AS requests FROM trace_spans"
-            f" WHERE {since} AND thread_id IS NOT NULL GROUP BY thread_id ORDER BY cost_usd DESC, tokens DESC LIMIT 5", p).fetchall()
+            "SELECT thread_id, coalesce(sum(cost_usd),0) AS cost_usd, coalesce(sum(input_tokens)+sum(output_tokens),0) AS tokens,"
+            " count(DISTINCT trace_id) AS requests FROM trace_spans"
+            " WHERE started_at >= now() - make_interval(days => %(days)s) AND thread_id IS NOT NULL GROUP BY thread_id ORDER BY cost_usd DESC, tokens DESC LIMIT 5", p).fetchall()
     finally:
         if own:
             c.close()
