@@ -63,6 +63,7 @@ The project provides a browser-based support console and a FastAPI backend. It i
 - **Durable workflow checkpoints** through PostgreSQL
 - **NeMo and deterministic input guardrails**
 - **Agent execution event tracing**
+- **Cost and latency tracing per case**: every model call's tokens and estimated cost, attributed to the agent that made it, with an admin dashboard and CloudWatch alarms
 - **FastAPI REST API**
 - **Responsive browser chat interface**
 - **GlassFlow Rius observability integration**
@@ -180,13 +181,14 @@ Enterprise-Multi-Agent-Customer-Support-System/
 │   │   ├── llm.py               # Nova Lite response generation
 │   │   └── memory.py            # Pinecone indexes and semantic memory
 │   ├── static/
-│   │   ├── app.js               # Chat and approval browser logic
+│   │   ├── app.js               # Chat, review queue, audit log and cost dashboard
 │   │   └── style.css            # Support console styles
 │   ├── templates/
 │   │   └── index.html           # Main web interface
 │   ├── audit.py                 # Hash-chained, append-only audit log
 │   ├── audit_export.py          # Copies the audit log to locked S3 storage
 │   ├── auth.py                  # Sign-in, tokens and roles
+│   ├── telemetry.py             # Traces, model token and cost accounting, CloudWatch metrics
 │   ├── config.py                # Environment-backed settings
 │   ├── db.py                    # PostgreSQL schema and operations
 │   └── main.py                  # FastAPI application and API routes
@@ -200,7 +202,7 @@ Enterprise-Multi-Agent-Customer-Support-System/
 │   ├── Enterprise_Multi_Agent_Customer_Support_Doc.md
 │   ├── Enterprise_Multi_Agent_Implementation_Order.md
 │   └── Enterprise Multi-Agent Support Architecture.png
-├── infra/terraform/            # AWS: VPC, RDS, ECS Fargate, ALB, WAF, KMS, S3 Object Lock
+├── infra/terraform/            # AWS: VPC, RDS, ECS Fargate, ALB, WAF, KMS, S3 Object Lock, alarms
 ├── rails/
 │   ├── config.yml               # NeMo configuration
 │   └── rails.co                 # NeMo input flow
@@ -297,6 +299,11 @@ PINECONE_REGION=us-east-1
 RIUS_API_KEY=
 RIUS_SERVICE_NAME=enterprise-multi-agent
 RIUS_CAPTURE_CONTENT=false
+TRACING_ENABLED=true
+TRACE_RETENTION_DAYS=30
+MODEL_PRICES_JSON=
+METRICS_EMF=false
+METRICS_NAMESPACE=SupportAgents
 
 # Input guardrail mode
 ENABLE_NEMO=true
@@ -326,6 +333,11 @@ ENABLE_NEMO=true
 | `AUDIT_EXPORT_BUCKET` | No | — | S3 bucket (with Object Lock) that receives audit log copies |
 | `AUDIT_EXPORT_PREFIX` | No | `audit/` | Key prefix inside that bucket |
 | `AUDIT_EXPORT_DIR` | No | — | Local folder target instead of S3, for testing |
+| `TRACING_ENABLED` | No | `true` | Stores a trace for every request, with model tokens and cost |
+| `TRACE_RETENTION_DAYS` | No | `30` | Traces older than this are deleted at startup |
+| `MODEL_PRICES_JSON` | No | — | Overrides model prices, USD per 1,000 tokens, e.g. `{"amazon.nova-lite-v1:0":{"input":0.00006,"output":0.00024}}` |
+| `METRICS_EMF` | No | `false` | Prints CloudWatch Embedded Metric Format lines to stdout. The AWS setup turns this on |
+| `METRICS_NAMESPACE` | No | `SupportAgents` | CloudWatch namespace for those metrics |
 
 The application exits if neither `DATABASE_URL` nor the `DB_*` parts are set. Pinecone and Bedrock must also be available because policy seeding occurs during startup.
 
@@ -401,6 +413,7 @@ If startup validation fails, the server raises an error instead of silently cont
 3. Ask a status, policy, memory, or refund question.
 4. Select **Start new case** to reset the browser thread.
 5. When a refund requires review, sign in as a reviewer or admin, type a reason in the review queue and press **Approve** or **Reject**. Admins also see the latest audit entries and a **Verify chain** button.
+6. Admins get a **Cost and speed** panel: model cost, cost per request, tokens and p50/p95 request time for the last 1, 7 or 30 days, cost per day, breakdowns by model and by agent, and the latest requests. Pick a request to see its spans as a waterfall: which agents ran, in what order, how long each took and what each model call cost.
 
 Example flow:
 
@@ -480,6 +493,9 @@ curl -H "Authorization: Bearer $TOKEN" http://localhost:8000/api/orders
 | `PATCH` | `/api/admin/users/{email}` | `{"role":"...","active":false}` | Change a role or disable an account (admin) |
 | `GET` | `/api/admin/audit` | | Audit entries, newest first. Filters: `action`, `actor`, `target`, `limit` (up to 500), `before` (a `seq`, to page back) (admin) |
 | `GET` | `/api/admin/audit/verify` | | Recomputes the audit hash chain and returns `ok`, `checked`, `first_bad_seq` and `head` (admin) |
+| `GET` | `/api/admin/usage?days=7` | | Cost, tokens, requests and latency for the last 1 to 90 days, by model, agent, day and costliest case (admin) |
+| `GET` | `/api/admin/traces` | | Recent requests with their duration, tokens and cost. Filters: `thread_id`, `limit` (up to 200) (admin) |
+| `GET` | `/api/admin/traces/{trace_id}` | | Every span of one request, with its parent, start offset, duration, model, tokens and cost (admin) |
 
 Example:
 
@@ -547,6 +563,7 @@ PostgreSQL tables created by `app/db.py`:
 | `refund_approvals` | One row per person who approved a request |
 | `users`, `threads` | Accounts and roles, and who owns each case |
 | `audit_log` | Append-only, hash-chained security record |
+| `trace_spans` | One row per request, agent step, model call and guardrail check, with timing, tokens and estimated cost (no message text) |
 | `memory_facts` | Explicitly extracted per-thread facts |
 | `knowledge_documents` | Policy source documents |
 
@@ -676,21 +693,41 @@ Exit codes: `0` exported or nothing new, `1` chain broken, `2` no target set, `3
 
 ## Observability
 
-The application records structured events for:
+### Traces, tokens and cost
 
-- Knowledge seeding
-- Supervisor intent and order routing
-- Order lookup results
-- Policy retrieval
-- Refund approval decisions
-- Answer generation
-- Chat, guardrail, and approval failures
+Every API request becomes a trace in PostgreSQL (`trace_spans`). Inside it, each agent step, Bedrock chat call, embedding call and NeMo check is a span with its parent, start time, duration and status. Model spans also hold input and output tokens and an estimated cost, and they are attributed to the agent that made the call, so you can see that, say, `answer_agent` is 60% of spend.
 
-Retrieve a thread trace through:
+- **Tokens** come from Bedrock's own usage numbers. In local mode they are estimated from text length and the trace is marked `estimated`.
+- **Cost** is tokens times a price table in `app/telemetry.py` (USD per 1,000 tokens, on-demand). Prices change and differ by region, so check them against the Bedrock pricing page and override with `MODEL_PRICES_JSON` without a code change. A model with no price is flagged, not counted as free.
+- **Status** is `ok`, `error`, `rejected` (a 4xx such as a refused case) or `paused` (the refund waiting for a reviewer). Paused time is left out of latency figures.
+- **Privacy**: spans keep names, timings and counts, never the question or the answer.
+- Tracing never breaks a request: if the database write fails, the request still succeeds and a warning is logged.
+- Traces older than `TRACE_RETENTION_DAYS` are deleted at startup.
 
-```text
-GET /api/events/{thread_id}
-```
+Admins see all of this in the console's **Cost and speed** panel, or through `/api/admin/usage` and `/api/admin/traces`.
+
+### Metrics and alarms on AWS
+
+With `METRICS_EMF=true` (set by the Terraform), the app also prints CloudWatch Embedded Metric Format lines to its log, which CloudWatch turns into metrics with no agent or extra permission: `ModelCalls`, `ModelErrors`, `InputTokens`, `OutputTokens`, `ModelCostUSD` and `ModelLatency` by model, `Requests`, `RequestErrors` and `RequestLatency` by endpoint, `AgentLatency` by agent, `GuardrailBlocks`, and `AuditExportSucceeded` / `AuditExportFailed` from the scheduled export.
+
+`infra/terraform/monitoring.tf` adds a CloudWatch dashboard and these alarms, all sent to one encrypted SNS topic (with an optional email subscriber):
+
+| Alarm | Fires when |
+|---|---|
+| `http-5xx` | 5 or more server errors in 5 minutes |
+| `slow-responses` | p95 response time above `alarm_p95_seconds` for 15 minutes |
+| `no-healthy-tasks` | No task passes its health check for 3 minutes |
+| `model-cost` | Estimated Bedrock spend in one hour above `alarm_model_cost_usd_per_hour` |
+| `model-errors` | 5 or more failed Bedrock calls in 5 minutes |
+| `audit-export-failed` | The export found a broken hash chain |
+| `audit-export-missing` | No successful export for `audit_export_max_gap_hours` |
+| `rds-cpu`, `rds-storage`, `ecs-memory` | Database CPU above 80%, under 10% storage free, app memory above 85% |
+
+Set `monthly_budget_usd` to add an AWS Budget that alerts at 80% spent and 100% forecast. It covers the whole account, because on-demand Bedrock calls carry no tags.
+
+### Agent events and Rius
+
+The application still records structured events for knowledge seeding, routing, order lookup, policy retrieval, refund decisions, answer generation and failures. Retrieve them per case with `GET /api/events/{thread_id}`.
 
 When `RIUS_API_KEY` is configured, the application initializes GlassFlow Rius at startup and observes chat and approval operations. Set `RIUS_CAPTURE_CONTENT=true` only when content capture is approved by your privacy and security policy.
 
@@ -715,6 +752,8 @@ pytest
 | `test_auth.py` | Sign-in, expired and forged tokens, customer isolation, who may approve, admin user management | Yes |
 | `test_safe_refunds.py` | Required reasons, the two-person rule, one rejection stops a refund, concurrent decisions, the database-level guard | Yes |
 | `test_audit.py` | What is recorded, admin-only access, append-only triggers, tamper detection by the hash chain | Yes |
+| `test_audit_export.py` | Copies to a folder and to S3 with checksums, refusal when the chain is broken, the export heartbeat metric | Yes |
+| `test_telemetry.py` | Cost maths and price overrides, nested spans per agent, errors and pauses, tracing never breaking a request, CloudWatch metric format, admin-only access | Yes |
 | `test_evals.py` | The full eval set below, which must pass 100% in local mode | Yes |
 
 Without PostgreSQL the database tests are skipped and the rest still run.
@@ -802,6 +841,7 @@ For reliable verification, test:
 | Audit archive | S3 bucket with Object Lock, KMS encryption and access logging; an hourly scheduled task fills it |
 | Images | ECR with immutable tags, scan on push and a 30-image lifecycle |
 | CI access | GitHub OIDC role limited to this repository's `production` environment, able only to push the image and update this one service |
+| Monitoring | CloudWatch dashboard, alarms for errors, latency, health, model cost, the audit export and the database, an encrypted SNS alert topic, and an optional monthly budget |
 
 IAM is kept narrow: the app's task role may call only the two Bedrock models and write to the audit bucket. Security groups allow only load balancer to app on 8000 and app to database on 5432.
 
@@ -824,6 +864,7 @@ Then:
 2. On GitHub, create a `production` environment (add yourself as a required reviewer) and set the repository variables `AWS_DEPLOY_ROLE_ARN`, `AWS_REGION`, `ECR_REPOSITORY_URL`, `ECS_CLUSTER`, `ECS_SERVICE` and `TASK_FAMILY` from `terraform output`.
 3. Merge to `main`. CI builds, scans and pushes the image, then rolls it out.
 4. Set `desired_count = 2` and apply again. Sign in with `bootstrap_admin_email` and the password from `terraform output bootstrap_admin_secret_arn`, then change it.
+5. Confirm the alert email AWS sends to `alarm_email`. `terraform output dashboard_url` opens the CloudWatch dashboard.
 
 `GOVERNANCE` lock mode lets a specially permitted admin remove a lock; `COMPLIANCE` lets nobody, not even the account root, until it expires. Start with `GOVERNANCE` while you are trying it out.
 
@@ -857,8 +898,8 @@ Before production deployment:
 - Add retention policies for messages, events and facts
 - Run the app with a database role that cannot alter or own `audit_log`
 - Pin or validate model versions
-- Configure structured application logging and alerting
-- Add metrics for latency, model errors, guardrail blocks, and approval times
+- Check the model price table against current Bedrock pricing for your region, and set alarm limits for your traffic
+- Add approval-time metrics (how long refunds wait for a reviewer)
 
 The [Dockerfile](Dockerfile) builds a Python 3.12 image that runs as a non-root user and has a health check on `/api/health`. The AWS setup above supplies its settings and secrets.
 
@@ -905,7 +946,7 @@ Potential production extensions include:
 - Ticket creation and agent handoff
 - Multi-language support
 - Streaming model responses
-- Admin and reviewer dashboards
+- Per-customer usage limits based on the cost traces
 - Redis or managed cache
 - Kubernetes deployment as an alternative to ECS
 - Per-tenant memory partitions
