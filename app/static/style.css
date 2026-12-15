@@ -8,3 +8,24 @@
 .queue button{padding:6px 12px;margin:8px 8px 0 0}
 .queue input{display:block;width:100%;box-sizing:border-box;margin-top:8px;padding:6px 8px;font-size:13px}
 .queue small{display:block}
+.wide{grid-column:1/-1}
+.row{display:flex;align-items:center;gap:12px;flex-wrap:wrap}.row h2{margin:0;flex:1}
+.days{display:flex;align-items:center;gap:6px;font-size:13px;color:#475569}
+select{padding:8px;border:1px solid #cbd5e1;border-radius:8px;background:white}
+h3{font-size:14px;margin:18px 0 10px;color:#334155}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-top:10px}
+.tile{background:#f8fafc;border-radius:12px;padding:12px 14px}.tile b{display:block;font-size:22px}.tile span{font-size:12px;color:#64748b}
+.grid3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:18px}.grid2{display:grid;grid-template-columns:1fr 1.4fr;gap:18px}
+.bars{display:flex;flex-direction:column;gap:5px;font-size:12px}
+.bar{display:grid;grid-template-columns:78px 1fr 84px;align-items:center;gap:8px}
+.bar i{display:block;height:12px;background:#2563eb;border-radius:3px;min-width:2px}.bar em{font-style:normal;text-align:right;color:#475569}
+table{width:100%;border-collapse:collapse;font-size:12px}th,td{text-align:left;padding:6px 4px;border-bottom:1px solid #e2e8f0}td.n,th.n{text-align:right}
+.tall{max-height:340px}.pick{cursor:pointer}.pick:hover,.picked{background:#e0ecff}
+.err{border-left-color:#dc2626}.paused{border-left-color:#f59e0b}
+.waterfall{font-size:12px;max-height:340px;overflow:auto}
+.span{display:grid;grid-template-columns:minmax(120px,38%) 1fr;gap:8px;align-items:center;padding:3px 0}
+.span .lane{position:relative;height:14px;background:#f1f5f9;border-radius:3px}
+.span .lane i{position:absolute;top:0;bottom:0;border-radius:3px;background:#94a3b8;min-width:2px}
+.k-request i{background:#1e3a8a}.k-agent i{background:#2563eb}.k-llm i{background:#7c3aed}.k-embedding i{background:#0d9488}.k-guardrail i{background:#d97706}
+.span small{color:#64748b}
+@media(max-width:900px){.grid3,.grid2{grid-template-columns:1fr}}
