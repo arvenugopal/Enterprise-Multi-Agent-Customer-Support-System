@@ -1,7 +1,9 @@
-"""Pinecone policy retrieval and thread-isolated semantic memory. No offline fallback."""
+"""Pinecone policy retrieval and thread-isolated semantic memory.
+With LOCAL_MODE=true an in-memory keyword index stands in for Pinecone and Bedrock embeddings."""
 import hashlib, json, time
 from functools import lru_cache
 from app.config import settings
+from app import telemetry
 DIM = 1024
 
 @lru_cache(maxsize=1)
@@ -28,14 +30,25 @@ def ensure_index():
 
 @lru_cache(maxsize=1)
 def index():
+    if settings.local_mode:
+        from app.services.local_mode import LocalIndex
+        return LocalIndex()
     return ensure_index()
 
 def embedding(text):
-    from app.services.aws_client import bedrock_runtime_client
-    body = json.dumps({'inputText': text, 'dimensions': DIM, 'normalize': True})
-    r = bedrock_runtime_client().invoke_model(modelId=settings.bedrock_embed_model, body=body,
-                                               contentType='application/json', accept='application/json')
-    vector = json.loads(r['body'].read())['embedding']
+    with telemetry.model_call(settings.bedrock_embed_model, 'embedding', 'embed') as call:
+        if settings.local_mode:
+            from app.services.local_mode import keyword_vector
+            telemetry.estimate(call, text)
+            return keyword_vector(text)
+        from app.services.aws_client import bedrock_runtime_client
+        body = json.dumps({'inputText': text, 'dimensions': DIM, 'normalize': True})
+        r = bedrock_runtime_client().invoke_model(modelId=settings.bedrock_embed_model, body=body,
+                                                   contentType='application/json', accept='application/json')
+        payload = json.loads(r['body'].read())
+        call['input_tokens'] = payload.get('inputTextTokenCount')
+        call['output_tokens'] = 0
+    vector = payload['embedding']
     if len(vector) != DIM:
         raise RuntimeError('Embedding dimension mismatch')
     return vector

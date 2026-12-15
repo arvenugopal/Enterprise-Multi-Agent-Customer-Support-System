@@ -1,0 +1,9 @@
+# Lint for real errors only (syntax, undefined names, unused imports, likely bugs).
+# The original code keeps a compact style, so style rules are not enforced.
+target-version = "py312"
+extend-exclude = ["evals/results"]
+
+[lint]
+select = ["E9", "F", "B"]
+# FastAPI declares dependencies as Depends(...) in parameter defaults.
+ignore = ["B008"]
